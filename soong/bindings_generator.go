@@ -14,6 +14,8 @@ import (
 //go:generate go run ../../../build/blueprint/gobtools/codegen
 
 func init() {
+	pctx.Import("android/soong/android")
+
 	android.RegisterModuleType("generate_mojom_downgraded_files", mojomDowngradedFilesFactory)
 	android.RegisterModuleType("generate_mojom_pickles", mojomPicklesFactory)
 	android.RegisterModuleType("generate_mojom_headers", mojomHeadersFactory)
@@ -72,15 +74,6 @@ var (
 		Restat:          true,
 		SandboxDisabled: true,
 	}, "mojomGenerator", "package", "flags", "outDir", "templateDir")
-
-	mergeSrcjarsRule = pctx.StaticRule("mergeSrcjarsRule", blueprint.RuleParams{
-		Command: "${mergeZips} ${out} ${in}",
-		CommandDeps: []string{
-			"${mergeZips}",
-		},
-		Description:     "Merge .srcjars $in => $out",
-		SandboxDisabled: true,
-	})
 )
 
 type mojomDowngradedFilesProperties struct {
@@ -492,7 +485,7 @@ func (m *mojomSrcjar) GenerateAndroidBuildActions(ctx android.ModuleContext) {
 
 	out := android.PathForModuleGen(ctx, m.properties.Srcjar)
 	ctx.Build(pctx, android.BuildParams{
-		Rule:   mergeSrcjarsRule,
+		Rule:   android.MergeZipsRule,
 		Inputs: srcjars,
 		Output: out,
 	})
