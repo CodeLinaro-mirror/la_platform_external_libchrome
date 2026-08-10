@@ -881,6 +881,9 @@ cc_library {
         "com.android.bt",
     ],
     min_sdk_version: "30",
+    // Depending on libchrome is strongly discouraged. A strong reason (e.g.
+    // shares code with ChromeOS or Chromium components) is needed to add new
+    // users.
     visibility: [
         "//build/make/tools/otatools_package",
         "//device/google/bertha:__subpackages__",
