@@ -12,6 +12,7 @@
 #include "base/memory/ref_counted_memory.h"
 #include "base/message_loop/message_loop.h"
 #include "base/message_loop/message_loop_current.h"
+#include "base/message_loop/message_pump_default.h"
 #include "base/optional.h"
 #include "base/run_loop.h"
 #include "base/single_thread_task_runner.h"
@@ -176,8 +177,9 @@ class SequenceManagerTestWithMessageLoop : public SequenceManagerTestBase {
   void SetUpWithMessagePump() {
     mock_clock_.Advance(TimeDelta::FromMilliseconds(1));
     start_time_ = mock_clock_.NowTicks();
-    manager_ = std::make_unique<SequenceManagerForTest>(
-        std::make_unique<ThreadControllerWithMessagePumpImpl>(&mock_clock_));
+    manager_ = SequenceManagerForTest::Create(
+        std::make_unique<ThreadControllerWithMessagePumpImpl>(
+            std::make_unique<MessagePumpDefault>(), &mock_clock_));
     // ThreadControllerWithMessagePumpImpl doesn't provide a default tas runner.
     scoped_refptr<TaskQueue> default_task_queue =
         manager_->CreateTaskQueue<TestTaskQueue>(TaskQueue::Spec("default"));
@@ -3208,22 +3210,31 @@ TEST_P(SequenceManagerTest, TaskQueueDeletedOnAnotherThread) {
 
 namespace {
 
-void DoNothing() {}
-
-class PostTaskInDestructor {
+class RunOnDestructionHelper {
  public:
-  explicit PostTaskInDestructor(scoped_refptr<TaskQueue> task_queue)
-      : task_queue_(task_queue) {}
+  explicit RunOnDestructionHelper(base::OnceClosure task)
+      : task_(std::move(task)) {}
 
-  ~PostTaskInDestructor() {
-    task_queue_->PostTask(FROM_HERE, BindOnce(&DoNothing));
-  }
-
-  void Do() {}
+  ~RunOnDestructionHelper() { std::move(task_).Run(); }
 
  private:
-  scoped_refptr<TaskQueue> task_queue_;
+  base::OnceClosure task_;
 };
+
+base::OnceClosure RunOnDestruction(base::OnceClosure task) {
+  return base::BindOnce(
+      [](std::unique_ptr<RunOnDestructionHelper>) {},
+      base::Passed(std::make_unique<RunOnDestructionHelper>(std::move(task))));
+}
+
+base::OnceClosure PostOnDestructon(scoped_refptr<TestTaskQueue> task_queue,
+                                   base::OnceClosure task) {
+  return RunOnDestruction(base::BindOnce(
+      [](base::OnceClosure task, scoped_refptr<TestTaskQueue> task_queue) {
+        task_queue->PostTask(FROM_HERE, std::move(task));
+      },
+      base::Passed(std::move(task)), task_queue));
+}
 
 }  // namespace
 
@@ -3241,17 +3252,95 @@ TEST_P(SequenceManagerTest, TaskQueueUsedInTaskDestructorAfterShutdown) {
 
   thread->task_runner()->PostTask(
       FROM_HERE, BindOnce(
-                     [](scoped_refptr<SingleThreadTaskRunner> task_queue,
-                        std::unique_ptr<PostTaskInDestructor> test_object,
+                     [](scoped_refptr<TestTaskQueue> task_queue,
                         WaitableEvent* test_executed) {
-                       task_queue->PostTask(FROM_HERE,
-                                            BindOnce(&PostTaskInDestructor::Do,
-                                                     std::move(test_object)));
+                       task_queue->PostTask(
+                           FROM_HERE, PostOnDestructon(
+                                          task_queue, base::BindOnce([]() {})));
                        test_executed->Signal();
                      },
-                     main_tq, std::make_unique<PostTaskInDestructor>(main_tq),
-                     &test_executed));
+                     main_tq, &test_executed));
   test_executed.Wait();
+}
+
+TEST_P(SequenceManagerTest, DestructorPostChainDuringShutdown) {
+  // Checks that a chain of closures which post other closures on destruction do
+  // thing on shutdown.
+  scoped_refptr<TestTaskQueue> task_queue = CreateTaskQueue();
+  bool run = false;
+  task_queue->PostTask(
+      FROM_HERE,
+      PostOnDestructon(
+          task_queue,
+          PostOnDestructon(task_queue,
+                           RunOnDestruction(base::BindOnce(
+                               [](bool* run) { *run = true; }, &run)))));
+
+  manager_.reset();
+
+  EXPECT_TRUE(run);
+}
+
+class ThreadForOffThreadInitializationTest : public Thread {
+ public:
+  ThreadForOffThreadInitializationTest()
+      : base::Thread("ThreadForOffThreadInitializationTest") {}
+
+  void SequenceManagerCreated(
+      base::sequence_manager::SequenceManager* sequence_manager) {
+    // This executes on the creating thread.
+    DCHECK_CALLED_ON_VALID_SEQUENCE(creating_sequence_checker_);
+
+    queue_ = sequence_manager->CreateTaskQueue<TestTaskQueue>(
+        TaskQueue::Spec("default"));
+
+    // TaskQueue should not run tasks on the creating thread.
+    EXPECT_FALSE(queue_->RunsTasksInCurrentSequence());
+
+    // Override the default task runner before the thread is started.
+    sequence_manager->SetDefaultTaskRunner(queue_);
+    EXPECT_EQ(queue_, message_loop()->task_runner());
+
+    // Post a task to the queue.
+    message_loop()->task_runner()->PostTask(
+        FROM_HERE,
+        Bind([](bool* did_run_task) { *did_run_task = true; }, &did_run_task_));
+  }
+
+ private:
+  void Init() override {
+    // Queue should already be bound to this thread.
+    EXPECT_TRUE(queue_->RunsTasksInCurrentSequence());
+    EXPECT_EQ(queue_, ThreadTaskRunnerHandle::Get());
+  }
+
+  void Run(base::RunLoop* run_loop) override {
+    // Run the posted task.
+    Thread::Run(run_loop);
+    EXPECT_TRUE(did_run_task_);
+  }
+
+  scoped_refptr<SingleThreadTaskRunner> original_task_runner_;
+  scoped_refptr<TaskQueue> queue_;
+  bool did_run_task_ = false;
+
+  SEQUENCE_CHECKER(creating_sequence_checker_);
+};
+
+// Verifies the integration of off-thread SequenceManager and MessageLoop
+// initialization when starting a base::Thread.
+TEST_P(SequenceManagerTestWithCustomInitialization, OffThreadInitialization) {
+  ThreadForOffThreadInitializationTest thread;
+
+  base::Thread::Options options;
+  options.message_loop_type = base::MessageLoop::TYPE_DEFAULT;
+  options.on_sequence_manager_created = base::BindRepeating(
+      &ThreadForOffThreadInitializationTest::SequenceManagerCreated,
+      base::Unretained(&thread));
+  ASSERT_TRUE(thread.StartWithOptions(options));
+
+  // Waits for the thread to complete execution.
+  thread.Stop();
 }
 
 }  // namespace sequence_manager_impl_unittest

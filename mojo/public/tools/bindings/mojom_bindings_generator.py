@@ -176,7 +176,6 @@ class MojomProcessor(object):
 
     tree = _UnpickleAST(_FindPicklePath(rel_filename, args.gen_directories +
                                         [args.output_dir]))
-
     dirname = os.path.dirname(rel_filename.path)
 
     # Process all our imports first and collect the module object for each.
@@ -208,7 +207,6 @@ class MojomProcessor(object):
             module, args.output_dir, typemap=self._typemap.get(language, {}),
             variant=args.variant, bytecode_path=args.bytecode_path,
             for_blink=args.for_blink,
-            use_once_callback=args.use_once_callback,
             js_bindings_mode=args.js_bindings_mode,
             export_attribute=args.export_attribute,
             export_header=args.export_header,
@@ -265,7 +263,8 @@ def _FindPicklePath(rel_filename, search_dirs):
     path = os.path.join(search_dir, pickle_path)
     if os.path.isfile(path):
       return path
-  raise Exception("%s: Error: Could not find file in %r" % (pickle_path, search_dirs))
+  raise Exception("%s: Error: Could not find file in %r" %
+                  (pickle_path, search_dirs))
 
 
 def _GetPicklePath(rel_filename, output_dir):
@@ -436,9 +435,6 @@ def main():
   generate_parser.add_argument("--for_blink", action="store_true",
                                help="Use WTF types as generated types for mojo "
                                "string/array/map.")
-  generate_parser.add_argument(
-      "--use_once_callback", action="store_true",
-      help="Use base::OnceCallback instead of base::RepeatingCallback.")
   generate_parser.add_argument(
       "--js_bindings_mode", choices=["new", "both", "old"], default="new",
       help="This option only affects the JavaScript bindings. The value could "

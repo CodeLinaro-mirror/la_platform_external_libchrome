@@ -29,6 +29,15 @@ template <typename... Args> void Ignore(Args&&... args) {}
 #define INTERNAL_TRACE_EVENT_CATEGORY_GROUP_ENABLED_FOR_RECORDING_MODE(...) \
     false
 #define INTERNAL_TRACE_EVENT_ADD(...) INTERNAL_IGNORE(__VA_ARGS__)
+#define INTERNAL_TRACE_EVENT_ADD_WITH_ID(...) INTERNAL_IGNORE(__VA_ARGS__)
+#define INTERNAL_TRACE_EVENT_ADD_WITH_ID_TID_AND_TIMESTAMP(...) \
+    INTERNAL_IGNORE(__VA_ARGS__)
+#define INTERNAL_TRACE_EVENT_ADD_WITH_TIMESTAMP(...) \
+    INTERNAL_IGNORE(__VA_ARGS__)
+#define INTERNAL_TRACE_EVENT_ADD_LINK_IDS(...) INTERNAL_IGNORE(__VA_ARGS__)
+#define INTERNAL_TRACE_EVENT_METADATA_ADD(...) INTERNAL_IGNORE(__VA_ARGS__)
+#define INTERNAL_TRACE_EVENT_SCOPED_CONTEXT(...) INTERNAL_IGNORE(__VA_ARGS__)
+#define INTERNAL_TRACE_EVENT_UID(name) name
 
 namespace base {
 namespace trace_event {
@@ -42,6 +51,13 @@ class TraceLog {
 
   pid_t process_id() { return 0; }
   void SetCurrentThreadBlocksMessageLoop() {}
+};
+
+class BASE_EXPORT ConvertableToTraceFormat {
+ public:
+  ConvertableToTraceFormat() = default;
+  virtual ~ConvertableToTraceFormat() = default;
+  virtual void AppendAsTraceFormat(std::string* out) const {}
 };
 
 }  // namespace trace_event

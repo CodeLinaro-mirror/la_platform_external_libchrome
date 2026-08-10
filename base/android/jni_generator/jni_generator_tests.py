@@ -84,21 +84,21 @@ class TestGenerator(unittest.TestCase):
     stripped_generated = FilterText(generated_text)
     if stripped_golden == stripped_generated:
       return True
-    print self.id()
+    print(self.id())
     for line in difflib.context_diff(stripped_golden, stripped_generated):
-      print line
-    print '\n\nGenerated'
-    print '=' * 80
-    print generated_text
-    print '=' * 80
-    print 'Run with:'
-    print 'REBASELINE=1', sys.argv[0]
-    print 'to regenerate the data files.'
+      print(line)
+    print('\n\nGenerated')
+    print('=' * 80)
+    print(generated_text)
+    print('=' * 80)
+    print('Run with:')
+    print('REBASELINE=1', sys.argv[0])
+    print('to regenerate the data files.')
 
   def _ReadGoldenFile(self, golden_file):
     if not os.path.exists(golden_file):
       return None
-    with file(golden_file, 'r') as f:
+    with open(golden_file, 'r') as f:
       return f.read()
 
   def assertGoldenTextEquals(self, generated_text, suffix=''):
@@ -294,6 +294,8 @@ class TestGenerator(unittest.TestCase):
     content = h2.Generate()
     for k in jni_registration_generator.MERGEABLE_KEYS:
       content[k] = content.get(k, '')
+    content['HEADER_GUARD'] = 'HEADER_GUARD'
+    content['NAMESPACE'] = 'test'
 
     self.assertGoldenTextEquals(
         jni_registration_generator.CreateFromDict(content),
@@ -383,6 +385,8 @@ class TestGenerator(unittest.TestCase):
     content = h2.Generate()
     for k in jni_registration_generator.MERGEABLE_KEYS:
       content[k] = content.get(k, '')
+    content['HEADER_GUARD'] = 'HEADER_GUARD'
+    content['NAMESPACE'] = 'test'
 
     self.assertGoldenTextEquals(
         jni_registration_generator.CreateFromDict(content),

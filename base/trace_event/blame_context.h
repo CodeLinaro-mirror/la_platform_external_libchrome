@@ -8,6 +8,34 @@
 #include <inttypes.h>
 
 #include "base/base_export.h"
+
+// Replace with stub implementation.
+#if 1
+
+namespace base::trace_event {
+
+class BASE_EXPORT BlameContext {
+ public:
+  BlameContext(const char* category,
+               const char* name,
+               const char* type,
+               const char* scope,
+               int64_t id,
+               const BlameContext* parent_context) {}
+  virtual ~BlameContext() = default;
+
+  void Initialize() {}
+  void Enter() {}
+  void Leave() {}
+};
+
+}  // namespace base::trace_event
+
+#else
+
+#include <inttypes.h>
+
+#include "base/base_export.h"
 #include "base/macros.h"
 #include "base/threading/thread_checker.h"
 #include "base/trace_event/trace_log.h"
@@ -134,5 +162,7 @@ class BASE_EXPORT BlameContext
 
 }  // namespace trace_event
 }  // namespace base
+
+#endif
 
 #endif  // BASE_TRACE_EVENT_BLAME_CONTEXT_H_
