@@ -26,34 +26,26 @@ func init() {
 var (
 	pctx = android.NewPackageContext("android/soong/external/libchrome")
 
-	mojomBindingsGenerator = pctx.HostBinToolVariable("mojomBindingsGenerator", "mojom_bindings_generator")
-	mojomTypesDowngrader   = pctx.HostBinToolVariable("mojomTypesDowngrader", "mojom_types_downgrader")
-	mergeZips              = pctx.HostBinToolVariable("mergeZips", "merge_zips")
+	mojomBindingsGenerator     = pctx.HostBinToolVariable("mojomBindingsGenerator", "mojom_bindings_generator")
+	mojomBindingsGeneratorTool = pctx.HostTool("mojom_bindings_generator")
+	mojomTypesDowngrader       = pctx.HostTool("mojom_types_downgrader")
 
 	downgradeMojomTypesRule = pctx.StaticRule("downgradeMojomTypesRule", blueprint.RuleParams{
-		Command: `${mojomTypesDowngrader}
-		${in}
-		--outdir ${outDir}`,
-		CommandDeps: []string{
-			"${mojomTypesDowngrader}",
-		},
-		Description:     "Downgrade mojom files $in => $out",
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(
+			mojomTypesDowngrader,
+			` ${in} --outdir ${outDir}`,
+		),
+		Description: "Downgrade mojom files $in => $out",
 	}, "outDir")
 
 	generateMojomPicklesRule = pctx.StaticRule("generateMojomPicklesRule", blueprint.RuleParams{
-		Command: `${mojomBindingsGenerator}
-		--use_bundled_pylibs parse
-		-d ${package}
-		${flags}
-		-o ${outDir}
-		${in}`,
-		CommandDeps: []string{
-			"${mojomBindingsGenerator}",
-		},
-		Description:     "Mojo pickles generation $in => $out",
-		Restat:          true,
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(
+			android.Python3, " ",
+			mojomBindingsGeneratorTool,
+			` --use_bundled_pylibs parse -d ${package} ${flags} -o ${outDir} ${in}`,
+		),
+		Description: "Mojo pickles generation $in => $out",
+		Restat:      true,
 	}, "package", "flags", "outDir")
 
 	generateMojomSrcsRule = pctx.StaticRule("generateMojomSrcsRule", blueprint.RuleParams{
