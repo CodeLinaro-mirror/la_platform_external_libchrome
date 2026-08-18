@@ -26,9 +26,8 @@ func init() {
 var (
 	pctx = android.NewPackageContext("android/soong/external/libchrome")
 
-	mojomBindingsGenerator     = pctx.HostBinToolVariable("mojomBindingsGenerator", "mojom_bindings_generator")
-	mojomBindingsGeneratorTool = pctx.HostTool("mojom_bindings_generator")
-	mojomTypesDowngrader       = pctx.HostTool("mojom_types_downgrader")
+	mojomBindingsGenerator = pctx.HostTool("mojom_bindings_generator")
+	mojomTypesDowngrader   = pctx.HostTool("mojom_types_downgrader")
 
 	downgradeMojomTypesRule = pctx.StaticRule("downgradeMojomTypesRule", blueprint.RuleParams{
 		Command2: blueprint.NewCommand(
@@ -41,7 +40,7 @@ var (
 	generateMojomPicklesRule = pctx.StaticRule("generateMojomPicklesRule", blueprint.RuleParams{
 		Command2: blueprint.NewCommand(
 			android.Python3, " ",
-			mojomBindingsGeneratorTool,
+			mojomBindingsGenerator,
 			` --use_bundled_pylibs parse -d ${package} ${flags} -o ${outDir} ${in}`,
 		),
 		Description: "Mojo pickles generation $in => $out",
@@ -49,22 +48,21 @@ var (
 	}, "package", "flags", "outDir")
 
 	generateMojomSrcsRule = pctx.StaticRule("generateMojomSrcsRule", blueprint.RuleParams{
-		Command: `${mojomBindingsGenerator}
-		--use_bundled_pylibs generate
-		-o ${outDir}
-		-I=${package}:${package}
-		-d ${package}
-		${flags}
-		--bytecode_path=${templateDir}
-		--generators=${mojomGenerator}
-		--use_new_wrapper_types
-		${in}`,
-		CommandDeps: []string{
-			"${mojomBindingsGenerator}",
-		},
-		Description:     "Mojo sources generation $in => $out",
-		Restat:          true,
-		SandboxDisabled: true,
+		Command2: blueprint.NewCommand(
+			android.Python3, " ",
+			mojomBindingsGenerator,
+			" --use_bundled_pylibs generate",
+			" -o ${outDir}",
+			" -I=${package}:${package}",
+			" -d ${package}",
+			" ${flags}",
+			" --bytecode_path=${templateDir}",
+			" --generators=${mojomGenerator}",
+			" --use_new_wrapper_types",
+			" ${in}",
+		),
+		Description: "Mojo sources generation $in => $out",
+		Restat:      true,
 	}, "mojomGenerator", "package", "flags", "outDir", "templateDir")
 )
 
@@ -274,6 +272,7 @@ func (p *mojomGenerationProperties) flags(ctx android.ModuleContext) string {
 // implicitDeps collects all dependencies of the module.
 func (p *mojomGenerationProperties) implicitDeps(ctx android.ModuleContext) android.Paths {
 	deps := android.Paths{}
+	deps = append(deps, android.PathsForModuleSrc(ctx, p.Srcs)...)
 	deps = append(deps, android.PathsForModuleSrc(ctx, p.Pickles)...)
 	deps = append(deps, android.PathsForModuleSrc(ctx, p.Typemaps)...)
 	deps = append(deps, android.PathsForModuleSrc(ctx, []string{p.Templates})...)
