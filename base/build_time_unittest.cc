@@ -35,7 +35,6 @@ TEST(BuildTime, InThePast) {
   EXPECT_LT(base::GetBuildTime(), base::Time::Now());
   EXPECT_LT(base::GetBuildTime(), base::Time::NowFromSystemTime());
 }
-
 #if !defined(DONT_EMBED_BUILD_METADATA)
 TEST(BuildTime, NotTooFar) {
   // BuildTime must be less than 45 days old.

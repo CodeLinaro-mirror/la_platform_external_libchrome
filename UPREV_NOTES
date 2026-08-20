@@ -1,0 +1,77 @@
+# libchrome Uprev Notes
+
+This file records the history of `libchrome` uprevs from ChromeOS upstream, the upstream changes introduced, build and compatibility fixes applied, and downstream status across Android branches (including `main` and `tm-arc`).
+
+Newer uprev entries must be added at the **top** of this file.
+
+---
+
+## Uprev: ChromeOS Upstream r584422 (17eac9139e)
+
+* **Date**: Aug 12, 2026
+* **Upstream Commit**: `17eac9139e5e275af3eb6158359a0374d5e8310c`
+* **Upstream Milestone/Tag**: Chromium r584422 (Aug 20 2018)
+* **Previous Base**: Chromium r576279 (Jul 19 2018) (~1 month delta)
+* **Main Branch CL Change-Id**: `I38ec9aa68d8a78f69e7de43fb30ac1df82687646`
+* **Bug**: 544565292
+
+### Summary of Upstream Changes
+1. **TaskScheduler Refactoring**:
+   - Moved and refactored scheduler components into `base/task/` and `base/task/task_scheduler/`.
+   - Introduced `base/task/task_traits.h` / `task_traits.cc`.
+2. **SequenceManager Integration**:
+   - Added `base/task/sequence_manager/` (SequenceManager, TaskQueue, TaskQueueTaskRunner).
+3. **MessageLoop Internals**:
+   - Replaced `IncomingTaskQueue` with `PendingTaskQueue` and introduced `SequencedTaskSource`.
+4. **ObserverList Split**:
+   - Split `ObserverListThreadSafe` out of `observer_list.h` into dedicated `base/observer_list_threadsafe.h`.
+5. **Mojo / IPC & Serialization**:
+   - Updated `UnguessableToken` serialization and Mojo struct typemaps.
+   - Continued transition toward `base::OnceCallback` and `base::RepeatingCallback` signatures.
+
+### Adaptations & Fixes in `external/libchrome`
+* **`Android.bp`**:
+  - Added new source files under `base/task/`, `base/task/sequence_manager/`, and `base/task/task_scheduler/`.
+  - Added `libchrome-headers` filegroup mappings for `base/task/`.
+* **Tracing Stubs**:
+  - Preserved Android/ChromeOS tracing stubs in `base/trace_event/` (`blame_context.h`, `traced_value.h`, `trace_log.h`, `common/trace_event_common.h`).
+* **Hardware Buffer Compatibility**:
+  - Made `android_hardware_buffer_compat.h` self-contained to support ramdisk and recovery target variants.
+* **Build Scripts (Python 3 Migration)**:
+  - Updated `libchrome_tools/compute_build_timestamp.py` and `libchrome_tools/jni_generator_tests.py` for Python 3 compatibility.
+* **Compiler Warning Fixes**:
+  - Added virtual destructor to `base::sequence_manager::internal::SequencedTaskSource` to satisfy Clang `-Wnon-virtual-dtor`.
+
+### Status on Android `main`
+* **Local Verification**:
+  - Built full Android OS images locally for `caiman` (Pixel 9 Pro) and `vsoc_x86_64` (Cuttlefish).
+  - Built `libchrome`, `libchrome-crypto`, `libmojo`, and ran `libchrome_test` unittests with 100% pass.
+* **Tree-wide Status**: No breakages observed locally; broad multi-target verification across all device targets will rely on Android presubmit.
+
+### Status on Android `tm-arc` (Android 13 / Tiramisu / Bertha)
+*(Tested for verification; no CLs planned to land on `tm-arc` at this moment.)*
+
+* **Downstream Breakages Encountered & Fixes Required**:
+  1. `vendor/google_arc/services/arctraceservice/`:
+     - `ArcTraceService.h` / `.cpp`: Updated `QueryAvailableCategories`, `StartTracing`, and `StopTracing` callback parameters from `base::Callback` to `base::OnceCallback` / `base::RepeatingCallback`.
+  2. `vendor/google_arc/libs/camera/v3/`:
+     - `Camera3CallbackOpsDelegate.h` / `.cc`: Updated `RequestStreamBuffers` callback parameter to `base::OnceCallback`.
+  3. `vendor/google_arc/services/arcvmpowerservice/`:
+     - `ArcvmPowerService.h` / `.cpp`: Updated `Suspend` and `GetWakefulnessMode` callbacks to `base::OnceCallback`.
+* **Full Image Build**:
+  - Built the entire Android OS image (`bertha_x86_64-userdebug` / `cheets_bertha_x86_64`) locally, including `system.img`, `vendor.img`, `ramdisk.img`, and all guest ARC services with 100% build pass.
+* **Functional & Tast Verification (on `betty-arc-t` VM)**:
+  - Deployed images to leased VM and executed selected Tast integration tests:
+    - `arc.Boot.vm` [PASS]
+    - `arc.StartStop.vm` [PASS]
+    - `arc.ADBValidity.vm` [PASS]
+    - `arc.BuildProperties.vm` [PASS]
+    - `arc.CheckAndroidVersion.vm` [PASS]
+    - `arc.Clipboard.vm` [PASS] (Mojo IPC)
+    - `arc.Downloads.vm` [PASS] (Virtio-fs shared storage)
+    - `arc.Drivefs.vm` [PASS] (Google Drive virtio-fs integration)
+    - `arc.Optin.vm` [PASS] (GAIA Play Store provisioning)
+    - `arc.IntentForward.vm` [PASS] (Cross-OS intent routing)
+    - `arc.Notification.vm` [PASS] (ArcNotificationService Mojo bridge)
+    - `arc.SettingsBridge.vm` [PASS] (10 settings sync subtests)
+    - `arc.GuestPlayStore.vm` [PASS] (Guest mode app isolation)

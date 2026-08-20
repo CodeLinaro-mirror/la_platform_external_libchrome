@@ -11,6 +11,8 @@ to register all native methods that exist within an application."""
 
 import argparse
 import multiprocessing
+import os
+import re
 import string
 import sys
 
@@ -55,6 +57,10 @@ def GenerateJNIHeader(java_file_paths, output_file, args):
   for key in MERGEABLE_KEYS:
     combined_dict[key] = ''.join(d.get(key, '') for d in results)
 
+  combined_dict['HEADER_GUARD'] = \
+      re.sub(r'\W', '_', os.path.splitext(output_file)[0].upper()) + '_'
+  combined_dict['NAMESPACE'] = args.namespace
+
   header_content = CreateFromDict(combined_dict)
   if output_file:
     jni_generator.WriteOutput(output_file, header_content)
@@ -92,8 +98,8 @@ def CreateFromDict(registration_dict):
 //     base/android/jni_generator/jni_registration_generator.py
 // Please do not change its content.
 
-#ifndef HEADER_GUARD
-#define HEADER_GUARD
+#ifndef ${HEADER_GUARD}
+#define ${HEADER_GUARD}
 
 #include <jni.h>
 
@@ -114,17 +120,21 @@ ${JNI_NATIVE_METHOD_ARRAY}
 ${JNI_NATIVE_METHOD}
 // Step 4: Main dex and non-main dex registration functions.
 
-bool RegisterMainDexNatives(JNIEnv* env) {
+namespace ${NAMESPACE} {
+
+[[maybe_unused]] bool RegisterMainDexNatives(JNIEnv* env) {
 ${REGISTER_MAIN_DEX_NATIVES}
   return true;
 }
 
-bool RegisterNonMainDexNatives(JNIEnv* env) {
+[[maybe_unused]] bool RegisterNonMainDexNatives(JNIEnv* env) {
 ${REGISTER_NON_MAIN_DEX_NATIVES}
   return true;
 }
 
-#endif  // HEADER_GUARD
+}  // namespace ${NAMESPACE}
+
+#endif  // ${HEADER_GUARD}
 """)
   if len(registration_dict['FORWARD_DECLARATIONS']) == 0:
     return ''
@@ -316,8 +326,13 @@ def main(argv):
   arg_parser.add_argument('--output',
                           help='The output file path.')
   arg_parser.add_argument('--no_register_java',
+                          default=[],
                           help='A list of Java files which should be ignored '
-                          'by the parser.', default=[])
+                          'by the parser.')
+  arg_parser.add_argument('--namespace',
+                          default='',
+                          help='Namespace to wrap the registration functions '
+                          'into.')
   args = arg_parser.parse_args(build_utils.ExpandFileArgs(argv[1:]))
   args.sources_files = build_utils.ParseGnList(args.sources_files)
 
@@ -334,7 +349,8 @@ def main(argv):
 
   if args.depfile:
     build_utils.WriteDepfile(args.depfile, output_file,
-                             args.sources_files + java_file_paths)
+                             args.sources_files + java_file_paths,
+                             add_pydeps=False)
 
 
 if __name__ == '__main__':
