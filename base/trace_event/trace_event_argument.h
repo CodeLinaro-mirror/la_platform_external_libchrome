@@ -5,6 +5,78 @@
 #ifndef BASE_TRACE_EVENT_TRACE_EVENT_ARGUMENT_H_
 #define BASE_TRACE_EVENT_TRACE_EVENT_ARGUMENT_H_
 
+// Replace with stub implementation.
+#if 1
+
+#include <stddef.h>
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "base/base_export.h"
+#include "base/macros.h"
+#include "base/strings/string_piece.h"
+#include "base/trace_event/trace_event.h"
+
+namespace base {
+
+class Value;
+
+namespace trace_event {
+
+class BASE_EXPORT TracedValue : public ConvertableToTraceFormat {
+ public:
+  TracedValue() = default;
+  explicit TracedValue(size_t capacity) {}
+  ~TracedValue() override = default;
+
+  void EndDictionary() {}
+  void EndArray() {}
+
+  void SetInteger(const char* name, int value) {}
+  void SetDouble(const char* name, double value) {}
+  void SetBoolean(const char* name, bool value) {}
+  void SetString(const char* name, base::StringPiece value) {}
+  void SetValue(const char* name, const TracedValue& value) {}
+  void BeginDictionary(const char* name) {}
+  void BeginArray(const char* name) {}
+
+  void SetIntegerWithCopiedName(base::StringPiece name, int value) {}
+  void SetDoubleWithCopiedName(base::StringPiece name, double value) {}
+  void SetBooleanWithCopiedName(base::StringPiece name, bool value) {}
+  void SetStringWithCopiedName(base::StringPiece name,
+                               base::StringPiece value) {}
+  void SetValueWithCopiedName(base::StringPiece name,
+                              const TracedValue& value) {}
+  void BeginDictionaryWithCopiedName(base::StringPiece name) {}
+  void BeginArrayWithCopiedName(base::StringPiece name) {}
+
+  void AppendInteger(int) {}
+  void AppendDouble(double) {}
+  void AppendBoolean(bool) {}
+  void AppendString(base::StringPiece) {}
+  void BeginArray() {}
+  void BeginDictionary() {}
+
+  void AppendAsTraceFormat(std::string* out) const override {}
+
+  void SetValue(const char* name, std::unique_ptr<base::Value> value) {}
+  void SetBaseValueWithCopiedName(base::StringPiece name,
+                                  const base::Value& value) {}
+  void AppendBaseValue(const base::Value& value) {}
+
+  std::unique_ptr<base::Value> ToBaseValue() const { return nullptr; }
+
+ private:
+  DISALLOW_COPY_AND_ASSIGN(TracedValue);
+};
+
+}  // namespace trace_event
+}  // namespace base
+
+#else
+
 #include <stddef.h>
 
 #include <memory>
@@ -88,5 +160,7 @@ class BASE_EXPORT TracedValue : public ConvertableToTraceFormat {
 
 }  // namespace trace_event
 }  // namespace base
+
+#endif
 
 #endif  // BASE_TRACE_EVENT_TRACE_EVENT_ARGUMENT_H_

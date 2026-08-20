@@ -1,5 +1,13 @@
-jorgelo@google.com
-
-# For Mojo changes.
+fqj@google.com
 hidehiko@google.com
+neis@google.com
+
+# You must find someone familiar with libchrome to review any changes to Android.bp.
+# Build rules changes may suggesting adding new components, removing components, or adding new
+# clients, instead of trivial fixes or cherry-picks.
+per-file Android.bp=set noparent
+per-file Android.bp=fqj@google.com
+per-file Android.bp=hidehiko@google.com
+per-file Android.bp=neis@google.com
+
 include platform/system/core:/janitors/OWNERS #{LAST_RESORT_SUGGESTION}

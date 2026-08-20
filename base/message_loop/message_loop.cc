@@ -8,16 +8,17 @@
 #include <utility>
 
 #include "base/bind.h"
+#include "base/callback_helpers.h"
 #include "base/compiler_specific.h"
 #include "base/debug/task_annotator.h"
 #include "base/logging.h"
 #include "base/memory/ptr_util.h"
+#include "base/message_loop/message_loop_task_runner.h"
 #include "base/message_loop/message_pump_default.h"
 #include "base/message_loop/message_pump_for_io.h"
 #include "base/message_loop/message_pump_for_ui.h"
-#include "base/metrics/histogram_macros.h"
+#include "base/message_loop/sequenced_task_source.h"
 #include "base/run_loop.h"
-#include "base/third_party/dynamic_annotations/dynamic_annotations.h"
 #include "base/threading/thread_id_name_manager.h"
 #include "base/threading/thread_task_runner_handle.h"
 #include "base/trace_event/trace_event.h"
@@ -36,40 +37,9 @@ std::unique_ptr<MessagePump> ReturnPump(std::unique_ptr<MessagePump> pump) {
   return pump;
 }
 
-enum class ScheduledWakeupResult {
-  // The MessageLoop went to sleep with a timeout and woke up because of that
-  // timeout.
-  kCompleted,
-  // The MessageLoop went to sleep with a timeout but was woken up before it
-  // fired.
-  kInterrupted,
-};
-
-// Reports a ScheduledWakeup's result when waking up from a non-infinite sleep.
-// Reports are using a 14 day spread (maximum examined delay for
-// https://crbug.com/850450#c3), with 50 buckets that still yields 7 buckets
-// under 16ms and hence plenty of resolution.
-void ReportScheduledWakeupResult(ScheduledWakeupResult result,
-                                 TimeDelta intended_sleep) {
-  switch (result) {
-    case ScheduledWakeupResult::kCompleted:
-      UMA_HISTOGRAM_CUSTOM_TIMES("MessageLoop.ScheduledSleep.Completed",
-                                 intended_sleep,
-                                 base::TimeDelta::FromMilliseconds(1),
-                                 base::TimeDelta::FromDays(14), 50);
-      break;
-    case ScheduledWakeupResult::kInterrupted:
-      UMA_HISTOGRAM_CUSTOM_TIMES("MessageLoop.ScheduledSleep.Interrupted",
-                                 intended_sleep,
-                                 base::TimeDelta::FromMilliseconds(1),
-                                 base::TimeDelta::FromDays(14), 50);
-      break;
-  }
-}
-
 }  // namespace
 
-class MessageLoop::Controller : public internal::IncomingTaskQueue::Observer {
+class MessageLoop::Controller : public SequencedTaskSource::Observer {
  public:
   // Constructs a MessageLoopController which controls |message_loop|, notifying
   // |task_annotator_| when tasks are queued scheduling work on |message_loop|
@@ -79,7 +49,7 @@ class MessageLoop::Controller : public internal::IncomingTaskQueue::Observer {
 
   ~Controller() override;
 
-  // IncomingTaskQueue::Observer:
+  // SequencedTaskSource::Observer:
   void WillQueueTask(PendingTask* task) final;
   void DidQueueTask(bool was_empty) final;
 
@@ -203,7 +173,7 @@ MessageLoop::~MessageLoop() {
   for (int i = 0; i < 100; ++i) {
     DeletePendingTasks();
     // If we end up with empty queues, then break out of the loop.
-    tasks_remain = incoming_task_queue_->triage_tasks().HasTasks();
+    tasks_remain = sequenced_task_source_->HasTasks();
     if (!tasks_remain)
       break;
   }
@@ -215,12 +185,22 @@ MessageLoop::~MessageLoop() {
 
   thread_task_runner_handle_.reset();
 
-  // Tell the incoming queue that we are dying.
+  // Detach this instance's Controller from |this|. After this point,
+  // |underlying_task_runner_| may still receive tasks and notify the controller
+  // but the controller will no-op (and not use this MessageLoop after free).
+  // |underlying_task_runner_| being ref-counted and potentially kept alive by
+  // many SingleThreadTaskRunner refs, the best we can do is tell it to shutdown
+  // after which it will start returning false to PostTasks that happen-after
+  // this point (note that invoking Shutdown() first would not remove the need
+  // to DisconnectFromParent() since the controller is invoked *after* a task is
+  // enqueued and the incoming queue's lock is released (see
+  // MessageLoopTaskRunner::AddToIncomingQueue()).
+  // Details : while an "in-progress post tasks" refcount in Controller in lieu
+  // of |message_loop_lock_| would be an option to handle the "pending post
+  // tasks on shutdown" case, |message_loop_lock_| would still be required to
+  // serialize ScheduleWork() call and as such that optimization isn't worth it.
   message_loop_controller_->DisconnectFromParent();
-  incoming_task_queue_->Shutdown();
-  incoming_task_queue_ = nullptr;
-  unbound_task_runner_ = nullptr;
-  task_runner_ = nullptr;
+  underlying_task_runner_->Shutdown();
 
   // OK, now make it so that no one can find us.
   if (MessageLoopCurrent::IsBoundToCurrentThreadInternal(this))
@@ -294,13 +274,18 @@ void MessageLoop::RemoveTaskObserver(TaskObserver* task_observer) {
   task_observers_.RemoveObserver(task_observer);
 }
 
+void MessageLoop::SetAddQueueTimeToTasks(bool enable) {
+  DCHECK_CALLED_ON_VALID_THREAD(bound_thread_checker_);
+  underlying_task_runner_->SetAddQueueTimeToTasks(enable);
+}
+
 bool MessageLoop::IsIdleForTesting() {
   // Have unprocessed tasks? (this reloads the work queue if necessary)
-  if (incoming_task_queue_->triage_tasks().HasTasks())
+  if (sequenced_task_source_->HasTasks())
     return false;
 
   // Have unprocessed deferred tasks which can be processed at this run-level?
-  if (incoming_task_queue_->deferred_tasks().HasTasks() &&
+  if (pending_task_queue_.deferred_tasks().HasTasks() &&
       !RunLoop::IsNestedOnCurrentThread()) {
     return false;
   }
@@ -317,19 +302,16 @@ std::unique_ptr<MessageLoop> MessageLoop::CreateUnbound(
   return WrapUnique(new MessageLoop(type, std::move(pump_factory)));
 }
 
-// TODO(gab): Avoid bare new + WrapUnique below when introducing
-// SequencedTaskSource in follow-up @
-// https://chromium-review.googlesource.com/c/chromium/src/+/1088762.
 MessageLoop::MessageLoop(Type type, MessagePumpFactoryCallback pump_factory)
     : MessageLoopCurrent(this),
       type_(type),
       pump_factory_(std::move(pump_factory)),
-      message_loop_controller_(new Controller(this)),
-      incoming_task_queue_(MakeRefCounted<internal::IncomingTaskQueue>(
+      message_loop_controller_(
+          new Controller(this)),  // Ownership transferred on the next line.
+      underlying_task_runner_(MakeRefCounted<internal::MessageLoopTaskRunner>(
           WrapUnique(message_loop_controller_))),
-      unbound_task_runner_(MakeRefCounted<internal::MessageLoopTaskRunner>(
-          incoming_task_queue_)),
-      task_runner_(unbound_task_runner_) {
+      sequenced_task_source_(underlying_task_runner_.get()),
+      task_runner_(underlying_task_runner_) {
   // If type is TYPE_CUSTOM non-null pump_factory must be given.
   DCHECK(type_ != TYPE_CUSTOM || !pump_factory_.is_null());
 
@@ -350,9 +332,8 @@ void MessageLoop::BindToCurrentThread() {
       << "should only have one message loop per thread";
   MessageLoopCurrent::BindToCurrentThreadInternal(this);
 
+  underlying_task_runner_->BindToCurrentThread();
   message_loop_controller_->StartScheduling();
-  unbound_task_runner_->BindToCurrentThread();
-  unbound_task_runner_ = nullptr;
   SetThreadTaskRunnerHandle();
   thread_id_ = PlatformThread::CurrentId();
 
@@ -378,21 +359,18 @@ std::string MessageLoop::GetThreadName() const {
 
 void MessageLoop::SetTaskRunner(
     scoped_refptr<SingleThreadTaskRunner> task_runner) {
-  DCHECK_CALLED_ON_VALID_THREAD(bound_thread_checker_);
-
   DCHECK(task_runner);
-  DCHECK(task_runner->BelongsToCurrentThread());
-  DCHECK(!unbound_task_runner_);
-  task_runner_ = std::move(task_runner);
-  SetThreadTaskRunnerHandle();
-}
-
-void MessageLoop::ClearTaskRunnerForTesting() {
-  DCHECK_CALLED_ON_VALID_THREAD(bound_thread_checker_);
-
-  DCHECK(!unbound_task_runner_);
-  task_runner_ = nullptr;
-  thread_task_runner_handle_.reset();
+  if (thread_id_ == kInvalidThreadId) {
+    // ThreadTaskRunnerHandle will be set during BindToCurrentThread().
+    task_runner_ = std::move(task_runner);
+  } else {
+    // Once MessageLoop is bound, |task_runner_| may only be altered on the
+    // bound thread.
+    DCHECK_CALLED_ON_VALID_THREAD(bound_thread_checker_);
+    DCHECK(task_runner->BelongsToCurrentThread());
+    task_runner_ = std::move(task_runner);
+    SetThreadTaskRunnerHandle();
+  }
 }
 
 void MessageLoop::Run(bool application_tasks_allowed) {
@@ -415,7 +393,7 @@ void MessageLoop::Quit() {
 
 void MessageLoop::EnsureWorkScheduled() {
   DCHECK_CALLED_ON_VALID_THREAD(bound_thread_checker_);
-  if (incoming_task_queue_->triage_tasks().HasTasks())
+  if (sequenced_task_source_->HasTasks())
     pump_->ScheduleWork();
 }
 
@@ -431,8 +409,8 @@ bool MessageLoop::ProcessNextDelayedNonNestableTask() {
   if (RunLoop::IsNestedOnCurrentThread())
     return false;
 
-  while (incoming_task_queue_->deferred_tasks().HasTasks()) {
-    PendingTask pending_task = incoming_task_queue_->deferred_tasks().Pop();
+  while (pending_task_queue_.deferred_tasks().HasTasks()) {
+    PendingTask pending_task = pending_task_queue_.deferred_tasks().Pop();
     if (!pending_task.task.IsCancelled()) {
       RunTask(&pending_task);
       return true;
@@ -471,21 +449,49 @@ bool MessageLoop::DeferOrRunPendingTask(PendingTask pending_task) {
 
   // We couldn't run the task now because we're in a nested run loop
   // and the task isn't nestable.
-  incoming_task_queue_->deferred_tasks().Push(std::move(pending_task));
+  pending_task_queue_.deferred_tasks().Push(std::move(pending_task));
   return false;
 }
 
 void MessageLoop::DeletePendingTasks() {
-  incoming_task_queue_->triage_tasks().Clear();
-  incoming_task_queue_->deferred_tasks().Clear();
+  // Delete all currently pending tasks but not tasks potentially posted from
+  // their destructors. See ~MessageLoop() for the full logic mitigating against
+  // infite loops when clearing pending tasks. The ScopedClosureRunner below
+  // will be bound to a task posted at the end of the queue. After it is posted,
+  // tasks will be deleted one by one, when the bound ScopedClosureRunner is
+  // deleted and sets |deleted_all_originally_pending|, we know we've deleted
+  // all originally pending tasks.
+  bool deleted_all_originally_pending = false;
+  ScopedClosureRunner capture_deleted_all_originally_pending(BindOnce(
+      [](bool* deleted_all_originally_pending) {
+        *deleted_all_originally_pending = true;
+      },
+      Unretained(&deleted_all_originally_pending)));
+  sequenced_task_source_->InjectTask(
+      BindOnce([](ScopedClosureRunner) {},
+               std::move(capture_deleted_all_originally_pending)));
+
+  while (!deleted_all_originally_pending) {
+    PendingTask pending_task = sequenced_task_source_->TakeTask();
+
+    // New delayed tasks should be deleted after older ones.
+    if (!pending_task.delayed_run_time.is_null())
+      pending_task_queue_.delayed_tasks().Push(std::move(pending_task));
+  }
+
+  pending_task_queue_.deferred_tasks().Clear();
   // TODO(robliao): Determine if we can move delayed task destruction before
   // deferred tasks to maintain the MessagePump DoWork, DoDelayedWork, and
   // DoIdleWork processing order.
-  incoming_task_queue_->delayed_tasks().Clear();
+  pending_task_queue_.delayed_tasks().Clear();
 }
 
 void MessageLoop::ScheduleWork() {
   pump_->ScheduleWork();
+}
+
+TimeTicks MessageLoop::CapAtOneDay(TimeTicks next_run_time) {
+  return std::min(next_run_time, recent_time_ + TimeDelta::FromDays(1));
 }
 
 bool MessageLoop::DoWork() {
@@ -493,31 +499,17 @@ bool MessageLoop::DoWork() {
     return false;
 
   // Execute oldest task.
-  while (incoming_task_queue_->triage_tasks().HasTasks()) {
-    if (!scheduled_wakeup_.next_run_time.is_null()) {
-      // While the frontmost task may racily be ripe. The MessageLoop was awaken
-      // without needing the timeout anyways. Since this metric is about
-      // determining whether sleeping for long periods ever succeeds: it's
-      // easier to just consider any untriaged task as an interrupt (this also
-      // makes the logic simpler for untriaged delayed tasks which may alter the
-      // top of the task queue prior to DoDelayedWork() but did cause a wakeup
-      // regardless -- per currently requiring this immediate triage step even
-      // for long delays).
-      ReportScheduledWakeupResult(ScheduledWakeupResult::kInterrupted,
-                                  scheduled_wakeup_.intended_sleep);
-      scheduled_wakeup_ = ScheduledWakeup();
-    }
-
-    PendingTask pending_task = incoming_task_queue_->triage_tasks().Pop();
+  while (sequenced_task_source_->HasTasks()) {
+    PendingTask pending_task = sequenced_task_source_->TakeTask();
     if (pending_task.task.IsCancelled())
       continue;
 
     if (!pending_task.delayed_run_time.is_null()) {
       int sequence_num = pending_task.sequence_num;
       TimeTicks delayed_run_time = pending_task.delayed_run_time;
-      incoming_task_queue_->delayed_tasks().Push(std::move(pending_task));
+      pending_task_queue_.delayed_tasks().Push(std::move(pending_task));
       // If we changed the topmost task, then it is time to reschedule.
-      if (incoming_task_queue_->delayed_tasks().Peek().sequence_num ==
+      if (pending_task_queue_.delayed_tasks().Peek().sequence_num ==
           sequence_num) {
         pump_->ScheduleDelayedWork(delayed_run_time);
       }
@@ -531,27 +523,9 @@ bool MessageLoop::DoWork() {
 }
 
 bool MessageLoop::DoDelayedWork(TimeTicks* next_delayed_work_time) {
-  if (!task_execution_allowed_) {
+  if (!task_execution_allowed_ ||
+      !pending_task_queue_.delayed_tasks().HasTasks()) {
     *next_delayed_work_time = TimeTicks();
-    // |scheduled_wakeup_| isn't used in nested loops that don't process
-    // application tasks.
-    DCHECK(scheduled_wakeup_.next_run_time.is_null());
-    return false;
-  }
-
-  if (!incoming_task_queue_->delayed_tasks().HasTasks()) {
-    *next_delayed_work_time = TimeTicks();
-
-    // It's possible to be woken up by a system event and have it cancel the
-    // upcoming delayed task from under us before DoDelayedWork() -- see comment
-    // under |next_run_time > recent_time_|. This condition covers the special
-    // case where such a system event cancelled *all* pending delayed tasks.
-    if (!scheduled_wakeup_.next_run_time.is_null()) {
-      ReportScheduledWakeupResult(ScheduledWakeupResult::kInterrupted,
-                                  scheduled_wakeup_.intended_sleep);
-      scheduled_wakeup_ = ScheduledWakeup();
-    }
-
     return false;
   }
 
@@ -563,47 +537,21 @@ bool MessageLoop::DoDelayedWork(TimeTicks* next_delayed_work_time) {
   // efficient we'll be at handling the tasks.
 
   TimeTicks next_run_time =
-      incoming_task_queue_->delayed_tasks().Peek().delayed_run_time;
+      pending_task_queue_.delayed_tasks().Peek().delayed_run_time;
 
   if (next_run_time > recent_time_) {
     recent_time_ = TimeTicks::Now();  // Get a better view of Now();
     if (next_run_time > recent_time_) {
-      *next_delayed_work_time = next_run_time;
-
-      // If the loop was woken up early by an untriaged task:
-      // |scheduled_wakeup_| will have been handled already in DoWork(). If it
-      // wasn't, it means the early wake up was caused by a system event (e.g.
-      // MessageLoopForUI or IO).
-      if (!scheduled_wakeup_.next_run_time.is_null()) {
-        // Handling the system event may have resulted in cancelling the
-        // upcoming delayed task (and then it being pruned by
-        // DelayedTaskQueue::HasTasks()); hence, we cannot check for strict
-        // equality here. We can however check that the pending task is either
-        // still there or that a later delay replaced it in front of the queue.
-        // There shouldn't have been new tasks added in |delayed_tasks()| per
-        // DoWork() not having triaged new tasks since the last DoIdleWork().
-        DCHECK_GE(next_run_time, scheduled_wakeup_.next_run_time);
-
-        ReportScheduledWakeupResult(ScheduledWakeupResult::kInterrupted,
-                                    scheduled_wakeup_.intended_sleep);
-        scheduled_wakeup_ = ScheduledWakeup();
-      }
-
+      *next_delayed_work_time = CapAtOneDay(next_run_time);
       return false;
     }
   }
 
-  if (next_run_time == scheduled_wakeup_.next_run_time) {
-    ReportScheduledWakeupResult(ScheduledWakeupResult::kCompleted,
-                                scheduled_wakeup_.intended_sleep);
-    scheduled_wakeup_ = ScheduledWakeup();
-  }
+  PendingTask pending_task = pending_task_queue_.delayed_tasks().Pop();
 
-  PendingTask pending_task = incoming_task_queue_->delayed_tasks().Pop();
-
-  if (incoming_task_queue_->delayed_tasks().HasTasks()) {
-    *next_delayed_work_time =
-        incoming_task_queue_->delayed_tasks().Peek().delayed_run_time;
+  if (pending_task_queue_.delayed_tasks().HasTasks()) {
+    *next_delayed_work_time = CapAtOneDay(
+        pending_task_queue_.delayed_tasks().Peek().delayed_run_time);
   }
 
   return DeferOrRunPendingTask(std::move(pending_task));
@@ -617,51 +565,26 @@ bool MessageLoop::DoIdleWork() {
   bool need_high_res_timers = false;
 #endif
 
-  // Do not report idle metrics nor do any logic related to delayed tasks if
-  // about to quit the loop and/or in a nested loop where
-  // |!task_execution_allowed_|. In the former case, the loop isn't going to
-  // sleep and in the latter case DoDelayedWork() will not actually do the work
-  // this is prepping for.
+  // Do not report idle metrics if about to quit the loop and/or in a nested
+  // loop where |!task_execution_allowed_|. In the former case, the loop isn't
+  // going to sleep and in the latter case DoDelayedWork() will not actually do
+  // the work this is prepping for.
   if (ShouldQuitWhenIdle()) {
     pump_->Quit();
   } else if (task_execution_allowed_) {
-    incoming_task_queue_->ReportMetricsOnIdle();
-
-    if (incoming_task_queue_->delayed_tasks().HasTasks()) {
-      TimeTicks scheduled_wakeup_time =
-          incoming_task_queue_->delayed_tasks().Peek().delayed_run_time;
-
-      if (!scheduled_wakeup_.next_run_time.is_null()) {
-        // It's possible for DoIdleWork() to be invoked twice in a row (e.g. if
-        // the MessagePump processed system work and became idle twice in a row
-        // without application tasks in between -- some pumps with a native
-        // message loop do not invoke DoWork() / DoDelayedWork() when awaken for
-        // system work only). As in DoDelayedWork(), we cannot check for strict
-        // equality below as the system work may have cancelled the frontmost
-        // task.
-        DCHECK_GE(scheduled_wakeup_time, scheduled_wakeup_.next_run_time);
-
-        ReportScheduledWakeupResult(ScheduledWakeupResult::kInterrupted,
-                                    scheduled_wakeup_.intended_sleep);
-        scheduled_wakeup_ = ScheduledWakeup();
-      }
-
-      // Store the remaining delay as well as the programmed wakeup time in
-      // order to know next time this MessageLoop wakes up whether it woke up
-      // because of this pending task (is it still the frontmost task in the
-      // queue?) and be able to report the slept delta (which is lost if not
-      // saved here).
-      scheduled_wakeup_ = ScheduledWakeup{
-          scheduled_wakeup_time, scheduled_wakeup_time - TimeTicks::Now()};
-    }
+    // Only track idle metrics in MessageLoopForUI to avoid too much contention
+    // logging the histogram (https://crbug.com/860801) -- there's typically
+    // only one UI thread per process and, for practical purposes, restricting
+    // the MessageLoop diagnostic metrics to it yields similar information.
+    if (type_ == TYPE_UI)
+      pending_task_queue_.ReportMetricsOnIdle();
 
 #if defined(OS_WIN)
     // On Windows we activate the high resolution timer so that the wait
     // _if_ triggered by the timer happens with good resolution. If we don't
     // do this the default resolution is 15ms which might not be acceptable
     // for some tasks.
-    need_high_res_timers =
-        incoming_task_queue_->HasPendingHighResolutionTasks();
+    need_high_res_timers = pending_task_queue_.HasPendingHighResolutionTasks();
 #endif
   }
 
