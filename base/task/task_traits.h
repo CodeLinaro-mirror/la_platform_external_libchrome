@@ -123,15 +123,24 @@ struct WithBaseSyncPrimitives {};
 // Describes immutable metadata for a single task or a group of tasks.
 class BASE_EXPORT TaskTraits {
  private:
-  // ValidTrait ensures TaskTraits' constructor only accepts appropriate types.
-  struct ValidTrait {
-    ValidTrait(TaskPriority) {}
-    ValidTrait(TaskShutdownBehavior) {}
-    ValidTrait(MayBlock) {}
-    ValidTrait(WithBaseSyncPrimitives) {}
-  };
+  using TaskPriorityFilter =
+      trait_helpers::EnumTraitFilter<TaskPriority, TaskPriority::USER_VISIBLE>;
+  using MayBlockFilter = trait_helpers::BooleanTraitFilter<MayBlock>;
+  using TaskShutdownBehaviorFilter =
+      trait_helpers::EnumTraitFilter<TaskShutdownBehavior,
+                                     TaskShutdownBehavior::SKIP_ON_SHUTDOWN>;
+  using WithBaseSyncPrimitivesFilter =
+      trait_helpers::BooleanTraitFilter<WithBaseSyncPrimitives>;
 
  public:
+  // ValidTrait ensures TaskTraits' constructor only accepts appropriate types.
+  struct ValidTrait {
+    ValidTrait(TaskPriority);
+    ValidTrait(TaskShutdownBehavior);
+    ValidTrait(MayBlock);
+    ValidTrait(WithBaseSyncPrimitives);
+  };
+
   // Invoking this constructor without arguments produces TaskTraits that are
   // appropriate for tasks that
   //     (1) don't block (ref. MayBlock() and WithBaseSyncPrimitives()),
@@ -153,52 +162,42 @@ class BASE_EXPORT TaskTraits {
   // constexpr base::TaskTraits other_user_visible_may_block_traits = {
   //     base::MayBlock(), base::TaskPriority::USER_VISIBLE};
   template <class... ArgTypes,
-            class CheckArgumentsAreValidBaseTraits = std::enable_if_t<
-                trait_helpers::AreValidTraits<ValidTrait, ArgTypes...>::value>>
+            class CheckArgumentsAreValid = std::enable_if_t<
+                trait_helpers::AreValidTraits<ValidTrait, ArgTypes...>::value ||
+                trait_helpers::AreValidTraitsForExtension<ArgTypes...>::value>>
   constexpr TaskTraits(ArgTypes... args)
-      : priority_set_explicitly_(
-            trait_helpers::HasArgOfType<TaskPriority, ArgTypes...>::value),
-        priority_(trait_helpers::GetValueFromArgList(
-            trait_helpers::EnumArgGetter<TaskPriority,
-                                         TaskPriority::USER_VISIBLE>(),
+      : extension_(trait_helpers::GetTaskTraitsExtension(
+            trait_helpers::AreValidTraits<ValidTrait, ArgTypes...>{},
             args...)),
+        priority_(
+            trait_helpers::GetTraitFromArgList<TaskPriorityFilter>(args...)),
+        shutdown_behavior_(
+            trait_helpers::GetTraitFromArgList<TaskShutdownBehaviorFilter>(
+                args...)),
+        priority_set_explicitly_(
+            trait_helpers::TraitIsDefined<TaskPriorityFilter>(args...)),
         shutdown_behavior_set_explicitly_(
-            trait_helpers::HasArgOfType<TaskShutdownBehavior,
-                                        ArgTypes...>::value),
-        shutdown_behavior_(trait_helpers::GetValueFromArgList(
-            trait_helpers::EnumArgGetter<
-                TaskShutdownBehavior,
-                TaskShutdownBehavior::SKIP_ON_SHUTDOWN>(),
-            args...)),
-        may_block_(trait_helpers::GetValueFromArgList(
-            trait_helpers::BooleanArgGetter<MayBlock>(),
-            args...)),
-        with_base_sync_primitives_(trait_helpers::GetValueFromArgList(
-            trait_helpers::BooleanArgGetter<WithBaseSyncPrimitives>(),
-            args...)) {}
-
-  // Construct TaskTraits with extension traits. See task_traits_extension.h.
-  template <class... ArgTypes,
-            class AvoidConstructorRedeclaration = void,
-            class CheckArgsContainNonBaseTrait = std::enable_if_t<
-                !trait_helpers::AreValidTraits<ValidTrait, ArgTypes...>::value>>
-  constexpr TaskTraits(ArgTypes... args)
-      // Select those arguments that are valid base TaskTraits and forward them
-      // to the above constructor via a helper constructor.
-      : TaskTraits(std::forward_as_tuple(args...),
-                   trait_helpers::SelectIndices<
-                       trait_helpers::ValidTraitTester<ValidTrait>::IsValid,
-                       ArgTypes...>{}) {
-    // Select all other arguments and try to create an extension with them.
-    extension_ = MakeTaskTraitsExtensionHelper(
-        std::forward_as_tuple(args...),
-        trait_helpers::SelectIndices<
-            trait_helpers::ValidTraitTester<ValidTrait>::IsInvalid,
-            ArgTypes...>{});
-  }
+            trait_helpers::TraitIsDefined<TaskShutdownBehaviorFilter>(args...)),
+        may_block_(trait_helpers::GetTraitFromArgList<MayBlockFilter>(args...)),
+        with_base_sync_primitives_(
+            trait_helpers::GetTraitFromArgList<WithBaseSyncPrimitivesFilter>(
+                args...)) {}
 
   constexpr TaskTraits(const TaskTraits& other) = default;
   TaskTraits& operator=(const TaskTraits& other) = default;
+
+  // TODO(eseckler): Default the comparison operator once C++20 arrives.
+  bool operator==(const TaskTraits& other) const {
+    static_assert(24 == sizeof(TaskTraits),
+                  "Update comparison operator when TaskTraits change");
+    return extension_ == other.extension_ && priority_ == other.priority_ &&
+           shutdown_behavior_ == other.shutdown_behavior_ &&
+           priority_set_explicitly_ == other.priority_set_explicitly_ &&
+           shutdown_behavior_set_explicitly_ ==
+               other.shutdown_behavior_set_explicitly_ &&
+           may_block_ == other.may_block_ &&
+           with_base_sync_primitives_ == other.with_base_sync_primitives_;
+  }
 
   // Returns TaskTraits constructed by combining |left| and |right|. If a trait
   // is specified in both |left| and |right|, the returned TaskTraits will have
@@ -248,42 +247,32 @@ class BASE_EXPORT TaskTraits {
 
  private:
   constexpr TaskTraits(const TaskTraits& left, const TaskTraits& right)
-      : priority_set_explicitly_(left.priority_set_explicitly_ ||
-                                 right.priority_set_explicitly_),
+      : extension_(right.extension_.extension_id !=
+                           TaskTraitsExtensionStorage::kInvalidExtensionId
+                       ? right.extension_
+                       : left.extension_),
         priority_(right.priority_set_explicitly_ ? right.priority_
                                                  : left.priority_),
-        shutdown_behavior_set_explicitly_(
-            left.shutdown_behavior_set_explicitly_ ||
-            right.shutdown_behavior_set_explicitly_),
         shutdown_behavior_(right.shutdown_behavior_set_explicitly_
                                ? right.shutdown_behavior_
                                : left.shutdown_behavior_),
+        priority_set_explicitly_(left.priority_set_explicitly_ ||
+                                 right.priority_set_explicitly_),
+        shutdown_behavior_set_explicitly_(
+            left.shutdown_behavior_set_explicitly_ ||
+            right.shutdown_behavior_set_explicitly_),
         may_block_(left.may_block_ || right.may_block_),
         with_base_sync_primitives_(left.with_base_sync_primitives_ ||
-                                   right.with_base_sync_primitives_),
-        extension_(right.extension_.extension_id !=
-                           TaskTraitsExtensionStorage::kInvalidExtensionId
-                       ? right.extension_
-                       : left.extension_) {}
+                                   right.with_base_sync_primitives_) {}
 
-  // Helper constructor which selects those arguments from |args| that are
-  // indicated by the index_sequence and forwards them to the public
-  // constructor. Due to filtering, the indices may be non-contiguous.
-  template <class... ArgTypes, std::size_t... Indices>
-  constexpr TaskTraits(std::tuple<ArgTypes...> args,
-                       std::index_sequence<Indices...>)
-      : TaskTraits(
-            std::get<Indices>(std::forward<std::tuple<ArgTypes...>>(args))...) {
-  }
-
-  bool priority_set_explicitly_;
+  // Ordered for packing.
+  TaskTraitsExtensionStorage extension_;
   TaskPriority priority_;
-  bool shutdown_behavior_set_explicitly_;
   TaskShutdownBehavior shutdown_behavior_;
+  bool priority_set_explicitly_;
+  bool shutdown_behavior_set_explicitly_;
   bool may_block_;
   bool with_base_sync_primitives_;
-
-  TaskTraitsExtensionStorage extension_;
 };
 
 // Returns string literals for the enums defined in this file. These methods

@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "base/macros.h"
+#include "base/stl_util.h"
 #include "build/build_config.h"
 
 #if defined(OS_WIN)
@@ -95,6 +96,7 @@ typedef pthread_mutex_t* MutexHandle;
 #include "base/lazy_instance.h"
 #include "base/posix/eintr_wrapper.h"
 #include "base/strings/string_piece.h"
+#include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/sys_string_conversions.h"
@@ -557,15 +559,6 @@ void DisplayDebugMessageInDialog(const std::string& str) {
 }
 #endif  // !defined(NDEBUG)
 
-#if defined(OS_WIN)
-LogMessage::SaveLastError::SaveLastError() : last_error_(::GetLastError()) {
-}
-
-LogMessage::SaveLastError::~SaveLastError() {
-  ::SetLastError(last_error_);
-}
-#endif  // defined(OS_WIN)
-
 LogMessage::LogMessage(const char* file, int line, LogSeverity severity)
     : severity_(severity), file_(file), line_(line) {
   Init(file, line);
@@ -782,16 +775,24 @@ LogMessage::~LogMessage() {
         break;
     }
 #if 0 // This is for building Chromium browser on Android.
-    __android_log_write(priority, "chromium", str_newline.c_str());
+    const char* const tag = "chromium";
 #else
-    __android_log_write(
-        priority,
+    const char* const tag =
         base::CommandLine::InitializedForCurrentProcess() ?
             base::CommandLine::ForCurrentProcess()->
-                GetProgram().BaseName().value().c_str() : nullptr,
-        str_newline.c_str());
+                GetProgram().BaseName().value().c_str() : nullptr;
 #endif  // 0
-#endif  // defined(OS_ANDROID)
+#if DCHECK_IS_ON()
+    // Split the output by new lines to prevent the Android system from
+    // truncating the log.
+    for (const auto& line : base::SplitString(
+             str_newline, "\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL))
+      __android_log_write(priority, tag, line.c_str());
+#else
+    // The Android system may truncate the string if it's too long.
+    __android_log_write(priority, tag, str_newline.c_str());
+#endif
+#endif  // OS_ANDROID
     ignore_result(fwrite(str_newline.data(), str_newline.size(), 1, stderr));
     fflush(stderr);
   } else if (severity_ >= kAlwaysPrintErrorLevel) {
@@ -841,8 +842,17 @@ LogMessage::~LogMessage() {
       tracker->RecordLogMessage(str_newline);
 
     // Ensure the first characters of the string are on the stack so they
-    // are contained in minidumps for diagnostic purposes.
-    DEBUG_ALIAS_FOR_CSTR(str_stack, str_newline.c_str(), 1024);
+    // are contained in minidumps for diagnostic purposes. We place start
+    // and end marker values at either end, so we can scan captured stacks
+    // for the data easily.
+    struct {
+      uint32_t start_marker = 0xbedead01;
+      char data[1024];
+      uint32_t end_marker = 0x5050dead;
+    } str_stack;
+    base::strlcpy(str_stack.data, str_newline.data(),
+                  base::size(str_stack.data));
+    base::debug::Alias(&str_stack);
 
     if (log_assert_handler_stack.IsCreated() &&
         !log_assert_handler_stack.Get().empty()) {

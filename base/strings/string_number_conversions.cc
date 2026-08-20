@@ -14,7 +14,7 @@
 
 #include "base/logging.h"
 #include "base/numerics/safe_math.h"
-#include "base/scoped_clear_errno.h"
+#include "base/scoped_clear_last_error.h"
 #include "base/strings/utf_string_conversions.h"
 
 namespace base {

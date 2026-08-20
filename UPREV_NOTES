@@ -4,6 +4,80 @@ This file records the history of `libchrome` uprevs from ChromeOS upstream, the 
 
 Newer uprev entries must be added at the **top** of this file.
 
+## Uprev Summary
+
+| Upstream Revision | Upstream Date | Android `main` Status | `tm-arc` Status |
+| :--- | :--- | :--- | :--- |
+| **r601399** (`f2fed9f8ce`) | Oct 20, 2018 | Verified (`m` vsoc_x86_64, aosp_cheetah) | Verified: full image build + 13 Tast ARCVM tests passed on `betty-arc-t` VM |
+| **r584422** (`17eac9139e`) | Aug 20, 2018 | Verified (`m` caiman, vsoc_x86_64) | Verified: full image build + 13 Tast ARCVM tests passed on `betty-arc-t` VM |
+
+## Uprev: Chromium Upstream r601399 (f2fed9f8ce)
+
+* **Date**: Aug 20, 2026
+* **Upstream Commit**: `f2fed9f8ce70f6e392e3b6d1b73ab99277e73555`
+* **Upstream Milestone/Tag**: Chromium r601399 (Oct 20 2018)
+* **Previous Base**: Chromium r584422 (Aug 20 2018) (~2 months delta)
+* **Bug**: 544565292
+
+### Summary of Upstream Changes
+1. **Time & Saturated Casts**:
+   - `TimeDelta` conversion methods (`InMicroseconds`, `InSecondsF`, etc.) made `constexpr` with `DivideOrMax`.
+2. **Task Execution & Scheduler**:
+   - Expanded `base::PostTask` APIs in `base/task/post_task.h` and integrated `TaskExecutor` registration.
+   - Removed `TaskSchedulerAvailability` parameterization from `MessageLoopTest`.
+3. **ObserverList Improvements**:
+   - Added `base/observer_list_internal.h` / `base/observer_list_types.h` for checked observer tracking.
+4. **SysInfo Hardware Info**:
+   - Added `SysInfo::GetHardwareInfo` and `LowEndDeviceDetection` feature parameters.
+5. **Mojo Bindings & Python 3**:
+   - Updated Mojom bindings generator dependency verification and Python 3 compatibility.
+
+### Adaptations & Fixes in `external/libchrome`
+* **`Android.bp`**:
+   - Updated `libchrome-include-sources` with `base/scoped_clear_last_error.h`, `base/containers/checked_iterators.h`, `base/task/task_executor.h`, `base/threading/sequence_bound.h`, and `ui/gfx/geometry/*export.h`.
+   - Added new source files (`base/observer_list_internal.cc`, `base/observer_list_types.cc`, `base/posix/can_lower_nice_to.cc`, `base/task/post_task.cc`, `base/task/task_scheduler/*.cc`, `base/metrics/field_trial_params.cc`) to `libchrome-sources`.
+   - Added `base/test/scoped_task_environment.cc` to `libchrome_test`.
+   - Removed deprecated `base/scoped_clear_errno.h`, `base/strings/old_utf_string_conversions.h`, and `mojo/public/cpp/system/message.cc`.
+* **Merge Conflicts & Android Divergence**:
+   - `base/logging.cc`: Kept `#if 0` guard for Chromium on Android logging while integrating upstream newline splitting.
+   - `base/macros.h`: Cleaned up obsolete `CR_DEFINE_STATIC_LOCAL` macros while preserving Android `<android-base/macros.h>` header guards.
+   - `base/memory/platform_shared_memory_region_android.cc`: Aligned shared memory region size using `base::bits::Align`.
+   - `base/strings/string_number_conversions.cc`: Maintained standard C++ `std::to_string` / `strtod` implementation for Android without `dmg_fp`.
+   - `base/time/time.h`: Preserved `TimeDelta::FromDouble` `saturated_cast` while adopting upstream `constexpr` accessors.
+
+### Status on Android `main`
+* **Local Verification**:
+   - Built full Android OS images locally for `vsoc_x86_64` (Cuttlefish) (`m`).
+   - Built `libchrome`, `libchrome-crypto`, `libmojo`, and `libchrome_test`.
+   - Verified `aosp_cheetah-trunk_staging-userdebug` (`m libzucchini zucchini libchrome libmojo libchrome-crypto libchrome_test`).
+* **Presubmit Verification (Gerrit CL 41611751)**:
+   - Verified and passed all presubmit checks on Treehugger (`Presubmit-Verified+1`, `Performance+2`, `Coverage-Over-70p+2`) with 0 failures across all 63 presubmit build & test targets.
+
+### Status on Android `tm-arc` (Android 13 / Tiramisu / Bertha)
+*(Tested for verification; no CLs planned to land on `tm-arc` at this moment.)*
+
+* **Downstream Breakages Encountered & Fixes Required**:
+   1. `vendor/google_arc/services/arcbridgeservice/`:
+      - `ArcBridgeInstance.h`: Updated `ArcBridgeInstance::Observer` to inherit from `base::CheckedObserver` to satisfy `base::ObserverList` type requirements.
+* **Full Image Build**:
+   - Built the entire Android OS image (`bertha_x86_64-userdebug` / `cheets_bertha_x86_64`) locally, including `system.img` and all guest ARC services with 100% build pass.
+* **ARCVM Integration Tests on Betty VM**:
+   - Leased `betty-arc-t` VM via `crosfleet`, deployed local images via `push_to_device.py --force vmlab`.
+   - Executed full Tast ARCVM test suite with 100% pass (13/13 passed):
+     - `arc.Boot.vm` [PASS]
+     - `arc.Drivefs.vm` [PASS]
+     - `arc.Optin.vm` [PASS]
+     - `arc.StartStop.vm` [PASS]
+     - `arc.ADBValidity.vm` [PASS]
+     - `arc.BuildProperties.vm` [PASS]
+     - `arc.CheckAndroidVersion.vm` [PASS]
+     - `arc.Clipboard.vm` [PASS]
+     - `arc.Downloads.vm` [PASS]
+     - `arc.IntentForward.vm` [PASS]
+     - `arc.Notification.vm` [PASS]
+     - `arc.SettingsBridge.vm` [PASS]
+     - `arc.GuestPlayStore.vm` [PASS]
+
 ---
 
 ## Uprev: ChromeOS Upstream r584422 (17eac9139e)
