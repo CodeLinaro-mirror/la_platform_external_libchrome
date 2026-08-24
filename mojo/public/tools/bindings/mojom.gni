@@ -444,7 +444,7 @@ template("mojom") {
     if (!defined(invoker.skip_deps_check) || !invoker.skip_deps_check) {
       verify_deps_target_name = "${target_name}__verify_deps"
       verify_deps_target_names += [ ":$verify_deps_target_name" ]
-      source_file_name = target_name
+      mojom_target_name = target_name
 
       action(verify_deps_target_name) {
         script = mojom_generator_script
@@ -468,7 +468,7 @@ template("mojom") {
           "verify",
           "--filelist={{response_file_name}}",
           "-f",
-          rebase_path("$target_gen_dir/$source_file_name.deps_sources_list",
+          rebase_path("$target_gen_dir/$mojom_target_name.deps_sources_list",
                       root_build_dir),
           "--gen_dir",
           rebase_path(root_gen_dir, root_build_dir),
@@ -951,11 +951,15 @@ template("mojom") {
         testonly = invoker.testonly
       }
       defines = []
-      if (defined(invoker.export_define)) {
-        defines += [ invoker.export_define ]
-      }
-      if (defined(invoker.export_define_blink)) {
-        defines += [ invoker.export_define_blink ]
+      if (defined(bindings_configuration.for_blink) &&
+          bindings_configuration.for_blink) {
+        if (defined(invoker.export_define_blink)) {
+          defines += [ invoker.export_define_blink ]
+        }
+      } else {
+        if (defined(invoker.export_define)) {
+          defines += [ invoker.export_define ]
+        }
       }
       if (enabled_sources != []) {
         sources = process_file_template(enabled_sources, generator_cpp_outputs)

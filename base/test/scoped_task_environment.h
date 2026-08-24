@@ -98,6 +98,22 @@ class ScopedTaskEnvironment {
   // TaskScheduler and the (Thread|Sequenced)TaskRunnerHandle.
   ~ScopedTaskEnvironment();
 
+  class LifetimeObserver {
+   public:
+    virtual ~LifetimeObserver() = default;
+
+    virtual void OnScopedTaskEnvironmentCreated(
+        MainThreadType main_thread_type,
+        scoped_refptr<SingleThreadTaskRunner> task_runner) = 0;
+    virtual void OnScopedTaskEnvironmentDestroyed() = 0;
+  };
+
+  // Set a thread-local observer which will get notifications when
+  // a new ScopedTaskEnvironment is created or destroyed.
+  // This is needed due to peculiarities of Blink initialisation
+  // (Blink is per-test suite and ScopedTaskEnvironment is per-test).
+  static void SetLifetimeObserver(LifetimeObserver* lifetime_observer);
+
   // Returns a TaskRunner that schedules tasks on the main thread.
   scoped_refptr<base::SingleThreadTaskRunner> GetMainThreadTaskRunner();
 
@@ -124,6 +140,10 @@ class ScopedTaskEnvironment {
   // TickClock whose time is updated by FastForward(By|UntilNoTasksRemain).
   const TickClock* GetMockTickClock();
   std::unique_ptr<TickClock> DeprecatedGetMockTickClock();
+
+  // Only valid for instances with a MOCK_TIME MainThreadType.
+  // Returns the current virtual tick time (initially starting at 0).
+  base::TimeTicks NowTicks() const;
 
   // Only valid for instances with a MOCK_TIME MainThreadType.
   // Returns the number of pending tasks of the main thread's TaskRunner.
