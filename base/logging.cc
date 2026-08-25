@@ -777,10 +777,15 @@ LogMessage::~LogMessage() {
 #if 0 // This is for building Chromium browser on Android.
     const char* const tag = "chromium";
 #else
-    const char* const tag =
-        base::CommandLine::InitializedForCurrentProcess() ?
-            base::CommandLine::ForCurrentProcess()->
-                GetProgram().BaseName().value().c_str() : nullptr;
+    std::string tag_str;
+    const char* tag = nullptr;
+    if (base::CommandLine::InitializedForCurrentProcess()) {
+      tag_str = base::CommandLine::ForCurrentProcess()
+                    ->GetProgram()
+                    .BaseName()
+                    .value();
+      tag = tag_str.c_str();
+    }
 #endif  // 0
 #if DCHECK_IS_ON()
     // Split the output by new lines to prevent the Android system from
