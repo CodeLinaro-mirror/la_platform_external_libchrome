@@ -76,3 +76,46 @@ class TestFilters(unittest.TestCase):
             libchrome_filter.want_file(b"base/metrics/histogram.cc")
         )
         self.assertTrue(libchrome_filter.want_file(b"base/OWNERS.x/foo.cc"))
+
+    def test_filter_config_serde_json_lenient(self):
+        libchrome_filter = filters.Filter(
+            filter_config.WANT,
+            filter_config.WANT_EXCLUDE,
+            filter_config.ALWAYS_WANT,
+        )
+
+        self.assertTrue(
+            libchrome_filter.want_file(
+                b"third_party/rust/serde_json_lenient/v0_2/README.chromium"
+            )
+        )
+        self.assertTrue(
+            libchrome_filter.want_file(
+                b"third_party/rust/serde_json_lenient/v0_2/wrapper/lib.rs"
+            )
+        )
+        self.assertTrue(
+            libchrome_filter.want_file(
+                b"third_party/rust/serde_json_lenient/v0_2/wrapper/functions.h"
+            )
+        )
+        self.assertTrue(
+            libchrome_filter.want_file(
+                b"third_party/rust/chromium_crates_io/vendor/serde_json_lenient-v0_2/LICENSE-APACHE"
+            )
+        )
+        self.assertFalse(
+            libchrome_filter.want_file(
+                b"third_party/rust/chromium_crates_io/vendor/serde_json_lenient-v0_2/src/lib.rs"
+            )
+        )
+        self.assertFalse(
+            libchrome_filter.want_file(
+                b"third_party/rust/serde_json_lenient/v0_2/BUILD.gn"
+            )
+        )
+        self.assertFalse(
+            libchrome_filter.want_file(
+                b"third_party/rust/serde_json_lenient/v0_2/wrapper/BUILD.gn"
+            )
+        )

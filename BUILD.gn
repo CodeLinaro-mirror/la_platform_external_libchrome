@@ -5,6 +5,7 @@
 # BUILD.gn doesn't compile all files in the directory to reduce build size.
 # Missing files can be added if needed.
 
+import("//common-mk/cxxbridge.gni")
 import("//common-mk/mojom_bindings_generator.gni")
 import("//common-mk/mojom_type_mappings_generator.gni")
 import("//common-mk/pkg_config.gni")
@@ -35,6 +36,9 @@ group("all") {
       ":install_mojom_generated",
       ":libmojo",
     ]
+  }
+  if (use.test) {
+    deps += [ ":json_reader_rust_test" ]
   }
 }
 
@@ -97,8 +101,9 @@ config("libchrome_config") {
   # statically link separate copies of perfetto into each library.
   ldflags = [ "-Wl,--undefined-glob=*perfetto*SystemProducer*" ]
 
-  # Address sanitizer + coverage builds do not support -z,defs.
-  if (!(use.asan || use.coverage)) {
+  # Address sanitizer + coverage + fuzzer + other sanitizer builds do not
+  # support -z,defs.
+  if (!(use.asan || use.coverage || use.fuzzer || use.msan || use.ubsan)) {
     ldflags += [ "-Wl,-z,defs" ]
   }
 }
@@ -474,10 +479,84 @@ protozero_library("tracing_protozero") {
   sources = rebase_path(chrome_track_event_sources, ".", "base/tracing/protos")
 }
 
+# Generate third_party/rust/cxx/v1/cxx.h directly where Chromium headers
+# (such as base/strings/string_view_rust.h) include it.
+action("cxx_libheader") {
+  script = "//common-mk/file_generator_wrapper.py"
+  outputs = [
+    "${root_gen_dir}/libchrome/third_party/rust/cxx/v1/cxx.h",
+  ]
+  args = [
+           "cxxbridge",
+           "--header",
+           "--output",
+         ] + rebase_path(outputs, root_build_dir)
+}
+
+serde_json_lenient_dir = "third_party/rust/serde_json_lenient/v0_2"
+
+libchrome_rust_cxx_sources = [ "${serde_json_lenient_dir}/wrapper/lib.rs" ]
+
+# Fail `gn gen` if an uprev brings in Chromium's README.chromium for a
+# serde_json_lenient version other than the one pinned in the wrapper's
+# Cargo.toml (and vendored in rust_crates), so that a Chromium update of the
+# crate can't go unnoticed.
+#
+# There's no similar check that cxxbridge (dev-util/cxxbridge-cmd, which
+# generates the C++ side of the bridges) and the cxx crate (the Rust side)
+# have the same version: cxx puts its version into the bridge symbol names
+# (e.g. cxxbridge1$194$...), so a mismatch already fails to link.
+exec_script(
+    "libchrome_tools/rust/check_serde_json_lenient_version.py",
+    [
+      rebase_path("${serde_json_lenient_dir}/README.chromium", root_build_dir),
+      rebase_path("libchrome_tools/rust/serde_json_lenient_wrapper/Cargo.toml",
+                  root_build_dir),
+    ],
+    "",
+    [
+      "${serde_json_lenient_dir}/README.chromium",
+      "libchrome_tools/rust/serde_json_lenient_wrapper/Cargo.toml",
+    ])
+
+cxxbridge_header("libchrome_rust_bridge_headers") {
+  sources = libchrome_rust_cxx_sources
+  deps = [ ":cxx_libheader" ]
+}
+
+action_foreach("libchrome_rust_bridge_cc_gen") {
+  sources = libchrome_rust_cxx_sources
+  script = "//common-mk/file_generator_wrapper.py"
+  outformat = "{{source_gen_dir}}/{{source_file_part}}.cc"
+  args = [
+    "cxxbridge",
+    "{{source}}",
+    "--output",
+    outformat,
+  ]
+  outputs = [ outformat ]
+}
+
+rust_build_dir = getenv("RUST_BUILD_DIR")
+assert(rust_build_dir != "", "RUST_BUILD_DIR must be set")
+config("libchrome_rust_link") {
+  libs = [ "${rust_build_dir}/libchrome_rust.a" ]
+  ldflags = [
+    "-Wl,--exclude-libs,libchrome_rust.a",
+    "-Wl,--exclude-libs,libgcc_eh.a",
+    "-Wl,--exclude-libs,libunwind.a",
+  ]
+}
+
 libbase_sublibs = [
   {
     name = "base-core"
-    deps = [ ":tracing_protozero" ]
+    deps = [
+      ":cxx_libheader",
+      ":libchrome_rust_bridge_cc_gen",
+      ":libchrome_rust_bridge_headers",
+      ":tracing_protozero",
+    ]
     libs = [
       "dl",
       "double-conversion",
@@ -493,6 +572,7 @@ libbase_sublibs = [
     configs = [
       ":base_core_config",
       ":base_export_config",
+      ":libchrome_rust_link",
     ]
     sources = [
       "base/allocator/partition_allocator/src/partition_alloc/oom.cc",
@@ -565,7 +645,6 @@ libbase_sublibs = [
       "base/hash/md5_nacl.cc",
       "base/hash/sha1_nacl.cc",
       "base/json/json_file_value_serializer.cc",
-      "base/json/json_parser.cc",
       "base/json/json_reader.cc",
       "base/json/json_string_value_serializer.cc",
       "base/json/json_value_converter.cc",
@@ -861,7 +940,7 @@ libbase_sublibs = [
       "base/version.cc",
       "base/vlog.cc",
       "dump_without_crashing.cc",
-    ]
+    ] + get_target_outputs(":libchrome_rust_bridge_cc_gen")
 
     if (use_allocator_shim) {
       sources += [
@@ -1630,4 +1709,19 @@ install_config("install_partition_alloc_buildflag_header") {
   install_path = "/usr/include/libchrome"
   tree_relative_to =
       "${root_gen_dir}/libchrome/base/allocator/partition_allocator/src"
+}
+
+if (use.test) {
+  executable("json_reader_rust_test") {
+    sources = [ "libchrome_tools/rust/json_reader_rust_test.cc" ]
+    configs += [
+      "//common-mk:test",
+      ":libchrome_config",
+    ]
+    run_test = true
+    deps = [
+      ":all_buildflags",
+      ":base-core",
+    ]
+  }
 }

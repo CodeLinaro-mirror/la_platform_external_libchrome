@@ -24,6 +24,12 @@ WANT = [
     re.compile(rb"testing/[^/]*\.(cc|h)$"),
     re.compile(rb"third_party/(ipcz|jinja2|markupsafe|ply)"),
     re.compile(
+        rb"third_party/rust/serde_json_lenient/v[0-9_]+/(wrapper/|README\.chromium$)"
+    ),
+    re.compile(
+        rb"third_party/rust/chromium_crates_io/vendor/serde_json_lenient-v[0-9_]+/LICENSE-APACHE$"
+    ),
+    re.compile(
         rb"components/(json_schema|policy/core/common/[^/]*$|policy/policy_export.h|timers)"
     ),
     re.compile(

@@ -1,0 +1,12 @@
+[package]
+name = "serde_json_lenient_wrapper"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "../../../third_party/rust/serde_json_lenient/v0_2/wrapper/lib.rs"
+
+[dependencies]
+cxx = "1.0"
+serde = "1.0"
+serde_json_lenient = { version = "=0.2.4", features = ["float_roundtrip", "unbounded_depth"] }

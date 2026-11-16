@@ -1,0 +1,12 @@
+[package]
+name = "libchrome_rust"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "chrome_rust"
+path = "libchrome_tools/rust/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+serde_json_lenient_wrapper = { path = "libchrome_tools/rust/serde_json_lenient_wrapper" }
