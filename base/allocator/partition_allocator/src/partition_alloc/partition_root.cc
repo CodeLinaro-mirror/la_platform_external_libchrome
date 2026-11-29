@@ -31,6 +31,7 @@
 #include "partition_alloc/partition_alloc_public_constants.h"
 #include "partition_alloc/partition_bucket.h"
 #include "partition_alloc/partition_cookie.h"
+#include "partition_alloc/partition_lock.h"
 #include "partition_alloc/partition_oom.h"
 #include "partition_alloc/partition_page.h"
 #include "partition_alloc/reservation_offset_table.h"
@@ -377,7 +378,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
 
   if (slot_span->CanStoreRawSize()) {
     uint32_t utilized_slot_size =
-        static_cast<uint32_t>(RoundUpToSystemPage(slot_span->GetRawSize()));
+        static_cast<uint32_t>(RoundUpToSystemPage(slot_span->GetRawSize(root)));
     discardable_bytes = bucket->slot_size - utilized_slot_size;
     if (discardable_bytes && !accounting_only) {
       SlotSpanStart slot_span_start =
@@ -527,7 +528,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
         if (num_new_freelist_entries) {
           back->SetNext(entry);
         } else {
-          slot_span->SetFreelistHead(entry);
+          slot_span->SetFreelistHead(entry, root);
         }
         back = entry;
         num_new_freelist_entries++;
@@ -552,7 +553,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
           if (num_new_freelist_entries) {
             back->SetNext(entry);
           } else {
-            slot_span->SetFreelistHead(entry);
+            slot_span->SetFreelistHead(entry, root);
           }
           skipped = false;
         }
@@ -575,7 +576,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
 #endif
       } else {
         PA_DCHECK(!back);
-        slot_span->SetFreelistHead(nullptr);
+        slot_span->SetFreelistHead(nullptr, root);
       }
       PA_DCHECK(num_new_freelist_entries ==
                 num_provisioned_slots - slot_span->num_allocated_slots);
@@ -704,7 +705,8 @@ static void PartitionDumpSlotSpanStats(PartitionBucketMemoryStats* stats_out,
   }
 
   if (slot_span->CanStoreRawSize()) {
-    stats_out->active_bytes += static_cast<uint32_t>(slot_span->GetRawSize());
+    stats_out->active_bytes +=
+        static_cast<uint32_t>(slot_span->GetRawSize(root));
   } else {
     stats_out->active_bytes +=
         (slot_span->num_allocated_slots * stats_out->bucket_slot_size);
@@ -1354,7 +1356,7 @@ bool PartitionRoot::TryReallocInPlaceForDirectMap(
 
   DecreaseTotalSizeOfAllocatedBytes(reinterpret_cast<uintptr_t>(slot_span),
                                     slot_span->bucket->slot_size);
-  slot_span->SetRawSize(raw_size);
+  slot_span->SetRawSize(raw_size, this);
   slot_span->bucket->slot_size = new_slot_size;
   IncreaseTotalSizeOfAllocatedBytes(reinterpret_cast<uintptr_t>(slot_span),
                                     slot_span->bucket->slot_size, raw_size);
@@ -1426,11 +1428,23 @@ bool PartitionRoot::TryReallocInPlaceForNormalBuckets(
   }
 #endif  // PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
 
-  size_t current_usable_size = GetSlotUsableSize(slot_span);
+  size_t current_usable_size =
+      slot_span->CanStoreRawSize() ? 0 : GetSlotUsableSize(slot_span);
+  size_t new_usable_size = current_usable_size;
 
   if (slot_span->CanStoreRawSize()) {
-    size_t new_raw_size = AdjustSizeForExtrasAdd(new_size);
-    slot_span->SetRawSize(new_raw_size);
+    const size_t new_raw_size = AdjustSizeForExtrasAdd(new_size);
+    {
+      // `PartitionPurgeSlotSpan()` and `PartitionDumpSlotSpanStats()` read
+      // `GetRawSize()` under `PartitionRootLock(this)`. Synchronize raw size
+      // updates with the root lock so concurrent purging cannot discard pages
+      // needed by the resized allocation.
+      ::partition_alloc::internal::ScopedGuard guard{
+          internal::PartitionRootLock(this)};
+      current_usable_size = GetSlotUsableSize(slot_span);
+      slot_span->SetRawSize(new_raw_size, this);
+      new_usable_size = GetSlotUsableSize(slot_span);
+    }
 #if PARTITION_ALLOC_HAS_DCHECKED_BRP
     if (brp_enabled()) [[likely]] {
       internal::InSlotMetadata* new_ref_count = internal::InSlotMetadata::From(
@@ -1452,7 +1466,7 @@ bool PartitionRoot::TryReallocInPlaceForNormalBuckets(
     // raw size (otherwise we wouldn't know where to look for it later).
     if (settings_.use_cookie) {
       internal::PartitionCookieWriteValue(PA_UNSAFE_TODO(
-          static_cast<unsigned char*>(object) + GetSlotUsableSize(slot_span)));
+          static_cast<unsigned char*>(object) + new_usable_size));
     }
 #endif  // PA_BUILDFLAG(USE_PARTITION_COOKIE)
 
@@ -1478,7 +1492,7 @@ bool PartitionRoot::TryReallocInPlaceForNormalBuckets(
   internal::ThreadCache* thread_cache = GetOrCreateThreadCache();
   if (internal::ThreadCache::IsValid(thread_cache)) [[likely]] {
     thread_cache->RecordDeallocation(current_usable_size);
-    thread_cache->RecordAllocation(GetSlotUsableSize(slot_span));
+    thread_cache->RecordAllocation(new_usable_size);
   }
 
   return object;
@@ -1629,10 +1643,10 @@ PurgeResult PartitionRoot::PurgeMemory(int flags, PurgeState& purge_state) {
 
       // Do it at the end, as the actions above change the status of slot
       // spans (e.g. empty -> decommitted).
-      bucket.MaintainActiveList();
+      bucket.MaintainActiveList(this);
 
       if (sort_active_slot_spans_) {
-        bucket.SortActiveSlotSpans();
+        bucket.SortActiveSlotSpans(this);
       }
       // Checking at the end to make sure we make progress by processing at
       // least one bucket.
