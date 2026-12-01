@@ -748,7 +748,8 @@ PA_ALWAYS_INLINE void PartitionRoot::FreeNoHooksImmediateInternal(
                            FreeFlags::
                                kSchedulerLoopQuarantineForSanitizedObject)) {
     scheduler_loop_quarantine_for_sanitized_object_.Quarantine(
-        slot_start, slot_span, size_details);
+        internal::PartitionAllocQuarantineTraits::QuarantineUnit(
+            slot_start, slot_span, size_details));
     return;
   }
 
@@ -898,12 +899,13 @@ PA_ALWAYS_INLINE void PartitionRoot::RawFree(SlotStart slot_start,
     internal::SecureMemset(ptr, 0, GetSlotUsableSize(slot_span));
   }
 
-  DecreaseTotalSizeOfAllocatedBytes(slot_start.value(),
+  UntaggedSlotStart untagged_slot_start = slot_start.Untag();
+  DecreaseTotalSizeOfAllocatedBytes(untagged_slot_start.value(),
                                     slot_span->GetSlotSizeForBookkeeping());
 
   ::partition_alloc::internal::ScopedGuard guard{
       internal::PartitionRootLock(this)};
-  FreeInSlotSpan(slot_start.Untag(), slot_span);
+  FreeInSlotSpan(untagged_slot_start, slot_span);
 }
 #if PA_CONFIG(IS_NONCLANG_MSVC)
 #pragma optimize("", on)
@@ -1788,6 +1790,7 @@ PA_ALWAYS_INLINE void* PartitionRoot::ReallocInPlaceOrMove(
   constexpr bool no_hooks = ContainsFlags(alloc_flags, AllocFlags::kNoHooks);
   bool overridden = false;
   size_t old_usable_size = 0;
+  PartitionRoot* old_root = nullptr;
   if (!no_hooks && PartitionAllocHooks::IsReallocOverrideHookEnabled())
       [[unlikely]] {
     overridden = PartitionAllocHooks::ReallocOverrideHookIfEnabled(
@@ -1799,7 +1802,7 @@ PA_ALWAYS_INLINE void* PartitionRoot::ReallocInPlaceOrMove(
     // |ptr| may have been allocated in another root.
     SlotSpanMetadata* slot_span =
         SlotSpanMetadata::FromSlotStart(SlotStart::Unchecked(ptr).Untag());
-    auto* old_root = PartitionRoot::FromSlotSpanMetadata(slot_span);
+    old_root = PartitionRoot::FromSlotSpanMetadata(slot_span);
     bool success = false;
     bool tried_in_place_for_direct_map = false;
     {
@@ -1852,7 +1855,9 @@ PA_ALWAYS_INLINE void* PartitionRoot::ReallocInPlaceOrMove(
 #endif  // !PA_BUILDFLAG(MEMORY_TOOL_REPLACES_ALLOCATOR)
 
   // This realloc cannot be resized in-place. Sadness.
-  void* ret = AllocForRealloc<alloc_flags>(this, new_size, type_name);
+  PartitionRoot* target_root =
+      (old_root && old_root->settings_.intended_leak) ? old_root : this;
+  void* ret = AllocForRealloc<alloc_flags>(target_root, new_size, type_name);
   if (!ret) {
     return nullptr;
   }
@@ -1922,7 +1927,7 @@ internal::ThreadCache* PartitionRoot::EnsureThreadCache()
   return thread_cache;
 }
 
-internal::SchedulerLoopQuarantineRoot&
+internal::SchedulerLoopQuarantineRoot<internal::PartitionAllocQuarantineTraits>&
 PartitionRoot::GetSchedulerLoopQuarantineRoot() {
   return scheduler_loop_quarantine_root_;
 }
@@ -1945,9 +1950,12 @@ void PartitionRoot::SchedulerLoopQuarantine(
   internal::ThreadCache* thread_cache = GetThreadCache();
   if (internal::ThreadCache::IsValid(thread_cache)) [[likely]] {
     thread_cache->GetSchedulerLoopQuarantineBranch().Quarantine(
-        slot_start, slot_span, size_details);
+        partition_alloc::internal::PartitionAllocQuarantineTraits::
+            QuarantineUnit(slot_start, slot_span, size_details));
   } else {
-    scheduler_loop_quarantine_.Quarantine(slot_start, slot_span, size_details);
+    scheduler_loop_quarantine_.Quarantine(
+        partition_alloc::internal::PartitionAllocQuarantineTraits::
+            QuarantineUnit(slot_start, slot_span, size_details));
   }
 }
 
