@@ -24,6 +24,7 @@
 #include "partition_alloc/partition_alloc_base/compiler_specific.h"
 #include "partition_alloc/partition_alloc_base/component_export.h"
 #include "partition_alloc/partition_alloc_base/containers/span.h"
+#include "partition_alloc/partition_alloc_base/cpu.h"
 #include "partition_alloc/partition_alloc_base/thread_annotations.h"
 #include "partition_alloc/partition_alloc_check.h"
 #include "partition_alloc/partition_alloc_config.h"
@@ -745,7 +746,7 @@ static void PartitionDumpBucketStats(PartitionBucketMemoryStats* stats_out,
 }
 
 #if PA_BUILDFLAG(DCHECKS_ARE_ON)
-void DCheckIfManagedByPartitionAllocBRPPool(uintptr_t address) {
+void DCheckIfManagedByPartitionAllocBRPPool(tagging::UntaggedAddr address) {
   PA_DCHECK(IsManagedByPartitionAllocBRPPool(address));
 }
 #endif
@@ -1011,18 +1012,21 @@ void PartitionRoot::Init(PartitionOptions opts) {
         opts.scheduler_loop_quarantine_thread_local_config;
 
 #if PA_BUILDFLAG(HAS_MEMORY_TAGGING)
-    settings_.memory_tagging_enabled_ =
-        opts.memory_tagging.enabled == PartitionOptions::kEnabled;
     // Memory tagging is not supported in the configurable pool because MTE
     // stores tagging information in the high bits of the pointer, it causes
     // issues with components like V8's ArrayBuffers which use custom pointer
     // representations. All custom representations encountered so far rely on an
     // "is in configurable pool?" check, so we use that as a proxy.
-    PA_CHECK(!settings_.memory_tagging_enabled_ ||
+    PA_CHECK(opts.memory_tagging.enabled != PartitionOptions::kEnabled ||
              settings_.pool_handle != internal::kConfigurablePoolHandle);
+    settings_.memory_tagging_enabled_ =
+        opts.memory_tagging.enabled == PartitionOptions::kEnabled &&
+        internal::base::CPU::GetInstanceNoAllocation().has_mte();
 
     settings_.memory_tagging_reporting_mode_ =
-        opts.memory_tagging.reporting_mode;
+        settings_.memory_tagging_enabled_
+            ? opts.memory_tagging.reporting_mode
+            : TagViolationReportingMode::kDisabled;
 #endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING)
 
 #if PA_BUILDFLAG(ENABLE_THREAD_ISOLATION)
@@ -1206,8 +1210,9 @@ bool PartitionRoot::TryReallocInPlaceForDirectMap(
   // Slot-span metadata isn't MTE-tagged.
   // Metadata may not be placed inside GigaCage.
   PA_DCHECK(GetReservationOffsetTable().IsManagedByDirectMap(
-      internal::PartitionMetadataPageToSuperPage(
-          reinterpret_cast<uintptr_t>(slot_span), MetadataOffset())));
+      tagging::UntaggedAddr::FromUntaggedValue(
+          internal::PartitionMetadataPageToSuperPage(
+              reinterpret_cast<uintptr_t>(slot_span), MetadataOffset()))));
 #endif
 
   size_t raw_size = AdjustSizeForExtrasAdd(requested_size);
@@ -1270,7 +1275,8 @@ bool PartitionRoot::TryReallocInPlaceForDirectMap(
 #if PA_BUILDFLAG(DCHECKS_ARE_ON)
   uintptr_t reservation_start =
       slot_span_start.value() & internal::kSuperPageBaseMask;
-  PA_DCHECK(GetReservationOffsetTable().IsReservationStart(reservation_start));
+  PA_DCHECK(GetReservationOffsetTable().IsReservationStart(
+      tagging::UntaggedAddr::FromUntaggedValue(reservation_start)));
   PA_DCHECK(slot_span_start.value() + available_reservation_size ==
             reservation_start + current_reservation_size -
                 GetDirectMapMetadataAndGuardPagesSize() +
@@ -1353,8 +1359,8 @@ bool PartitionRoot::TryReallocInPlaceForNormalBuckets(
     internal::SlotSpanMetadata* slot_span,
     size_t new_size) {
   auto slot_start = SlotStart::Unchecked(object).Untag();
-  PA_DCHECK(
-      GetReservationOffsetTable().IsManagedByNormalBuckets(slot_start.value()));
+  PA_DCHECK(GetReservationOffsetTable().IsManagedByNormalBuckets(
+      slot_start.AsUntaggedAddr()));
 
   // TODO: note that tcmalloc will "ignore" a downsizing realloc() unless the
   // new size is a significant percentage smaller. We could do the same if we
@@ -1469,7 +1475,7 @@ PA_ALWAYS_INLINE size_t GetExternalUsableSizeFromMetadata(const void* ptr) {
   size_t usable = root->GetSlotUsableSize(slot_span);
 #if PA_BUILDFLAG(CHECKED_SPAN_HAS_METADATA_SUPPORT)
   if (root->brp_enabled()) [[likely]] {
-    const uintptr_t address = UntagPtr(ptr);
+    const tagging::UntaggedAddr address = tagging::StripTag(ptr);
     const auto reservation_info = internal::ReservationOffsetTable::Get(
                                       internal::pool_handle::kBRPPoolHandle)
                                       .GetAddressInfo(address);
@@ -2076,7 +2082,7 @@ PartitionRoot::GetSlotSizeForTesting(const void* object) const {
 
 // static
 PA_NOINLINE PartitionRoot* PartitionRoot::GetRootFromAddress(void* object) {
-  uintptr_t address = reinterpret_cast<uintptr_t>(UntagPtr(object));
+  const tagging::UntaggedAddr address = tagging::StripTag(object);
   if (!IsManagedByPartitionAlloc(address)) {
     // No PartitionRoot because the `object` is not managed by PartitionAlloc.
     return nullptr;

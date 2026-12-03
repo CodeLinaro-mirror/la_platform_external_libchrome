@@ -266,12 +266,14 @@ void File::Close() {
 
   SCOPED_FILE_TRACE("Close");
   ScopedBlockingCall scoped_blocking_call(FROM_HERE, BlockingType::MAY_BLOCK);
+  file_.reset();
 #if BUILDFLAG(IS_ANDROID)
   if (java_parcel_file_descriptor_) {
     internal::ContentUriClose(java_parcel_file_descriptor_);
+    java_parcel_file_descriptor_.Reset();
   }
 #endif
-  file_.reset();
+  path_.clear();
 }
 
 int64_t File::Seek(Whence whence, int64_t offset) {
@@ -593,9 +595,10 @@ void File::DoInitialize(const FilePath& path, uint32_t flags) {
     }
 
     // Save path for any call to GetInfo().
-    path_ = result->content_uri;
-    file_.reset(result->fd);
-    java_parcel_file_descriptor_ = result->java_parcel_file_descriptor;
+    path_ = std::move(result->content_uri);
+    file_ = std::move(result->fd);
+    java_parcel_file_descriptor_ =
+        std::move(result->java_parcel_file_descriptor);
     created_ = result->created;
     async_ = (flags & FLAG_ASYNC);
     error_details_ = FILE_OK;

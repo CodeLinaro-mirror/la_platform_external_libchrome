@@ -99,10 +99,10 @@ void RecordAllocOrFree(uintptr_t addr, size_t size);
 // call to IsManagedByPartitionAllocBRPPool into the .cc file.
 #if PA_BUILDFLAG(DCHECKS_ARE_ON)
 PA_COMPONENT_EXPORT(PARTITION_ALLOC)
-void DCheckIfManagedByPartitionAllocBRPPool(uintptr_t address);
+void DCheckIfManagedByPartitionAllocBRPPool(tagging::UntaggedAddr address);
 #else
 PA_ALWAYS_INLINE void DCheckIfManagedByPartitionAllocBRPPool(
-    uintptr_t address) {}
+    tagging::UntaggedAddr address) {}
 #endif
 
 #if PA_BUILDFLAG(CHECKED_SPAN_HAS_METADATA_SUPPORT)
@@ -545,8 +545,7 @@ PartitionRoot::GetRootFromAddressInFirstSuperpage(void* object) {
   // *parallel* ones:
   // 1. object -> root
   // 2. object -> slot_span (inside FreeInline)
-  uintptr_t object_addr = SlotStart::Unchecked(object).Untag().value();
-  return FromAddrInFirstSuperpage(object_addr);
+  return FromAddrInFirstSuperpage(tagging::StripTag(object));
 }
 
 // static
@@ -581,8 +580,7 @@ PartitionRoot::GetSlotStartAndSlotSpanFromAddress(void* object) {
   // PartitionFree() in the shim.
 #if PA_BUILDFLAG(USE_PARTITION_ALLOC_AS_MALLOC) && \
     !PA_BUILDFLAG(ENABLE_SYSTEM_FREE_FALLBACK)
-  uintptr_t object_addr = SlotStart::Unchecked(object).Untag().value();
-  PA_CHECK(IsManagedByPartitionAlloc(object_addr));
+  PA_CHECK(IsManagedByPartitionAlloc(tagging::StripTag(object)));
 #endif
 
 #if PA_BUILDFLAG(EXPENSIVE_DCHECKS_ARE_ON)
@@ -591,7 +589,7 @@ PartitionRoot::GetSlotStartAndSlotSpanFromAddress(void* object) {
   SlotStart slot_start = SlotStart::Unchecked(object);
 #endif
   SlotSpanMetadata* slot_span =
-      SlotSpanMetadata::FromAddr(slot_start.Untag().value(), this);
+      SlotSpanMetadata::FromAddr(slot_start.Untag().AsUntaggedAddr(), this);
   PA_DCHECK(PartitionRoot::FromSlotSpanMetadata(slot_span) == this);
 
   return {slot_start, slot_span};
@@ -916,19 +914,13 @@ PA_ALWAYS_INLINE void PartitionRoot::RetagSlotIfNeeded(
     UntaggedSlotStart slot_start,
     size_t slot_size) {
   void* slot_start_ptr = slot_start.Tag().ToObject();
-  // This branch is |likely| because HAS_MEMORY_TAGGING build flag is true for
-  // arm64 Android devices and only a small portion of them will have memory
-  // tagging enabled.
-  if (!IsMemoryTaggingEnabled()) [[likely]] {
-    return;
-  }
-
-  if (slot_size <= internal::kMaxMemoryTaggingSize) [[likely]] {
+  if (ShouldTagSlotsOfSize(slot_size)) [[unlikely]] {
     // Exclude the previous tag so that immediate use after free is detected
     // 100% of the time.
-    uint8_t previous_tag = internal::ExtractTagFromPtr(slot_start_ptr);
-    internal::TagMemoryRangeRandomly(slot_start_ptr, slot_size,
-                                     1 << previous_tag);
+    uint8_t previous_tag = tagging::ExtractTag(slot_start_ptr);
+    std::ignore = tagging::AssignRandomTagToMemoryRange(
+        slot_start.AsUntaggedAddr(), slot_size,
+        tagging::TagExclusionMask::Excluding(previous_tag));
   }
 }
 #endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING)
@@ -1021,10 +1013,13 @@ PA_ALWAYS_INLINE PartitionRoot* PartitionRoot::FromSlotSpanMetadata(
 
 PA_ALWAYS_INLINE PartitionRoot* PartitionRoot::FromFirstSuperPage(
     uintptr_t super_page) {
-  PA_DCHECK(internal::ReservationOffsetTable::Get(super_page)
-                .IsReservationStart(super_page));
+  const auto super_page_addr =
+      tagging::UntaggedAddr::FromUntaggedValue(super_page);
+  PA_DCHECK(internal::ReservationOffsetTable::Get(super_page_addr)
+                .IsReservationStart(super_page_addr));
   // Slow
-  const std::ptrdiff_t offset = internal::GetMetadataOffsetFromAddr(super_page);
+  const std::ptrdiff_t offset =
+      internal::GetMetadataOffsetFromAddr(super_page_addr);
   auto* extent_entry = internal::PartitionSuperPageToExtent(super_page, offset);
   PartitionRoot* root = extent_entry->root;
   PA_DCHECK(root->inverted_self_ == ~reinterpret_cast<uintptr_t>(root));
@@ -1032,10 +1027,12 @@ PA_ALWAYS_INLINE PartitionRoot* PartitionRoot::FromFirstSuperPage(
 }
 
 PA_ALWAYS_INLINE PartitionRoot* PartitionRoot::FromAddrInFirstSuperpage(
-    uintptr_t address) {
-  uintptr_t super_page = address & internal::kSuperPageBaseMask;
-  PA_DCHECK(internal::ReservationOffsetTable::Get(super_page)
-                .IsReservationStart(super_page));
+    tagging::UntaggedAddr address) {
+  uintptr_t super_page = address.value() & internal::kSuperPageBaseMask;
+  const auto super_page_addr =
+      tagging::UntaggedAddr::FromUntaggedValue(super_page);
+  PA_DCHECK(internal::ReservationOffsetTable::Get(super_page_addr)
+                .IsReservationStart(super_page_addr));
   return FromFirstSuperPage(super_page);
 }
 

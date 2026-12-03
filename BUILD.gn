@@ -1521,6 +1521,7 @@ partition_alloc_headers = [
   "base/allocator/partition_allocator/src/partition_alloc/*.h",
   "base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/*.h",
   "base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/cxx_wrapper/*.h",
+  "base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/debug/*.h",
   "base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/types/*.h",
   "base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/strings/*.h",
   "base/allocator/partition_allocator/src/partition_alloc/pointers/*.h",
