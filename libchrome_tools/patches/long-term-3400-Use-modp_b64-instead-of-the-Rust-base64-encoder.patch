@@ -1,28 +1,32 @@
-From 7a525edf6ed7e0c611031e030800ff4e53510d83 Mon Sep 17 00:00:00 2001
+From 9e00ebdcc2c9a640295959b78c59f1908ec49e52 Mon Sep 17 00:00:00 2001
 From: Jeff Lin <jeffulin@google.com>
-Date: Wed, 4 Nov 2026 14:26:30 +0000
+Date: Fri, 4 Dec 2026 01:50:48 +0000
 Subject: [PATCH] Use modp_b64 instead of the Rust base64 encoder
 
 r1732037 (crrev.com/c/8694650) makes base::Base64EncodeAppend() use the
 Rust base64 crate (through base/base64_rust_shim.rs.h) when
-kBase64SimdBase64Encode is enabled, and r1732134 (crrev.com/c/8616235)
-removes the simdutf implementation.
+kBase64SimdBase64Encode is enabled, r1732134 (crrev.com/c/8616235)
+removes the simdutf implementation, and r1760963 (crrev.com/c/8845616)
+wires up base::Base64Decode() to the Rust base64 crate behind
+kBase64SimdBase64Decode.
 
-The rust-related files are currently not supported in libchrome. Drop
-the Rust includes and make the base64-simd encoding path fall back to
-modp_b64, which is also the default path (kBase64SimdBase64Encode is
-disabled by default).
+The rust-related files for base64 are currently not supported in
+libchrome. Drop the Rust includes and make the base64-simd encoding and
+decoding paths fall back to modp_b64, which is also the default path
+(both kBase64SimdBase64Encode and kBase64SimdBase64Decode are disabled
+by default).
 
 BUG=None
 TEST=sudo emerge libchrome
 
 patch-name: long-term-3400-Use-modp_b64-instead-of-the-Rust-base64-encoder.patch
+Change-Id: I304281e87795fa607a4d50348d818cb2b3b57606
 ---
- base/base64.cc | 21 +++------------------
- 1 file changed, 3 insertions(+), 18 deletions(-)
+ base/base64.cc | 81 ++++++--------------------------------------------
+ 1 file changed, 9 insertions(+), 72 deletions(-)
 
 diff --git a/base/base64.cc b/base/base64.cc
-index 20818c378a..2bf689c462 100644
+index c330ed86b1..7a945d091e 100644
 --- a/base/base64.cc
 +++ b/base/base64.cc
 @@ -9,16 +9,13 @@
@@ -63,12 +67,91 @@ index 20818c378a..2bf689c462 100644
 -  span<uint8_t> write = as_writable_bytes(span(*output).last(encode_data_len));
 -
 -  const size_t written_size = internal::base64_simd_encode(
--      SpanToRustSlice(input), rust::Slice<uint8_t>(write.data(), write.size()));
+-      SpanToRustSlice(input), rust::Slice<uint8_t>(write));
 -  CHECK_EQ(written_size, write.size());
 +  Base64EncodeAppendModpB64(input, output);
  }
  
+ bool Base64DecodeModpB64(std::string_view input,
+@@ -121,50 +106,12 @@ bool Base64DecodeModpB64(std::string_view input,
+   return true;
+ }
+ 
++// The rust-related files are currently not supported in libchrome, so the
++// Rust base64-simd decoder is not available. Fall back to modp_b64.
+ bool Base64DecodeBase64Simd(std::string_view input,
+                             std::string* output,
+                             Base64DecodePolicy policy) {
+-  const bool strict = policy == Base64DecodePolicy::kStrict;
+-  std::string decode_buf;
+-  decode_buf.resize(internal::base64_simd_decoded_len_estimate(input.size()));
+-
+-  span<uint8_t> write = as_writable_byte_span(decode_buf);
+-  rust::Slice<uint8_t> write_slice(write);
+-  internal::Base64DecodeResult result = internal::base64_simd_decode(
+-      SpanToRustSlice(as_byte_span(input)), write_slice, strict);
+-
+-  // Forgiving mode requires whitespace to be stripped prior to decoding. That
+-  // is skipped above to keep the "happy path" of input without whitespace as
+-  // fast as possible. Since whitespace in `input` will always cause
+-  // `base64_simd_decode` to fail, strip whitespace on failure instead. This is
+-  // not much slower than scanning for whitespace first, even for input with
+-  // whitespace.
+-  if (!result.ok && policy == Base64DecodePolicy::kForgiving) {
+-    // Using `output` here could avoid an allocation when decoding is done
+-    // in-place, but doing so violates the API contract that `output` is only
+-    // modified on success.
+-    std::string input_without_whitespace;
+-    RemoveChars(input, as_string_view(kInfraAsciiWhitespace),
+-                &input_without_whitespace);
+-    // The required decoded size is at most what was computed above, so
+-    // `decode_buf` fits the decoded bytes at its current size without calling
+-    // base64_simd_decoded_len_estimate() again.
+-    CHECK_LE(input_without_whitespace.size(), input.size());
+-    result = internal::base64_simd_decode(
+-        SpanToRustSlice(as_byte_span(input_without_whitespace)), write_slice,
+-        strict);
+-  }
+-
+-  if (!result.ok) {
+-    return false;
+-  }
+-
+-  CHECK_LE(result.written, decode_buf.size());
+-
+-  // Shrinks the buffer and makes it NUL-terminated.
+-  decode_buf.resize(result.written);
+-  *output = std::move(decode_buf);
+-  return true;
++  return Base64DecodeModpB64(input, output, policy);
+ }
+ 
+ std::optional<std::vector<uint8_t>> Base64DecodeModpB64(
+@@ -186,21 +133,11 @@ std::optional<std::vector<uint8_t>> Base64DecodeModpB64(
+   return write_buf;
+ }
+ 
++// The rust-related files are currently not supported in libchrome, so the
++// Rust base64-simd decoder is not available. Fall back to modp_b64.
+ std::optional<std::vector<uint8_t>> Base64DecodeBase64Simd(
+     std::string_view input) {
+-  std::vector<uint8_t> write_buf(
+-      internal::base64_simd_decoded_len_estimate(input.size()));
+-  const internal::Base64DecodeResult result = internal::base64_simd_decode(
+-      SpanToRustSlice(as_byte_span(input)), rust::Slice<uint8_t>(write_buf),
+-      /*strict=*/true);
+-  if (!result.ok) {
+-    return std::nullopt;
+-  }
+-
+-  CHECK_LE(result.written, write_buf.size());
+-
+-  write_buf.resize(result.written);
+-  return write_buf;
++  return Base64DecodeModpB64(input);
+ }
+ 
  }  // namespace
 -- 
-2.56.0.455.g6c5a503b38-goog
+2.56.1.915.g69d5ec7298-goog
 

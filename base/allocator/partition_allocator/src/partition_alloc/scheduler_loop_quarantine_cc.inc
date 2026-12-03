@@ -176,7 +176,7 @@ template <bool thread_bound,
           typename Traits>
 bool SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
     IsQuarantineTarget(internal::BucketSizeDetails size_details) const {
-  if (!enable_quarantine_ || pause_quarantine_) [[unlikely]] {
+  if (!IsActive()) [[unlikely]] {
     return false;
   }
   if (size_details.slot_size() > BucketIndexLookup::kMaxBucketSize ||
@@ -189,14 +189,6 @@ bool SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
     return false;
   }
   return true;
-}
-
-template <bool thread_bound,
-          QuarantineTarget quarantine_target,
-          typename Traits>
-void SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
-    SetCapacityInBytes(size_t capacity_in_bytes) {
-  branch_capacity_in_bytes_.store(capacity_in_bytes, std::memory_order_relaxed);
 }
 
 template <bool thread_bound,
@@ -231,7 +223,7 @@ void SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
 #if PA_BUILDFLAG(DCHECKS_ARE_ON)
   PA_DCHECK(!being_destructed_);
 #endif  // PA_BUILDFLAG(DCHECKS_ARE_ON)
-  if (!enable_quarantine_ || pause_quarantine_) [[unlikely]] {
+  if (!IsActive()) [[unlikely]] {
     return Traits::AllocatorInterface::Free(allocator_root_, unit);
   }
   if (unit.slot_size() > BucketIndexLookup::kMaxBucketSize ||
@@ -485,6 +477,7 @@ void SchedulerLoopQuarantineBranch<thread_bound, quarantine_target, Traits>::
     DangerouslyDisablePurge() {
   g_no_purge.store(true, std::memory_order_relaxed);
 }
+
 
 // static
 template <bool thread_bound,

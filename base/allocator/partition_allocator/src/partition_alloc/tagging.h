@@ -5,8 +5,8 @@
 #ifndef PARTITION_ALLOC_TAGGING_H_
 #define PARTITION_ALLOC_TAGGING_H_
 
-// This file contains method definitions to support Armv8.5-A's memory tagging
-// extension.
+// Types and primitives for pointer and memory tagging (Armv8.5-A MTE, plus
+// parameterized tag layouts via `TagSpec`).
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +19,10 @@
 #include "partition_alloc/partition_alloc_check.h"
 #include "partition_alloc/partition_alloc_config.h"
 #include "partition_alloc/untagged_addr.h"
+
+#if PA_BUILDFLAG(HAS_MEMORY_TAGGING) && PA_BUILDFLAG(IS_APPLE)
+#include <atomic>
+#endif
 
 #if PA_BUILDFLAG(HAS_MEMORY_TAGGING) && PA_BUILDFLAG(IS_ANDROID)
 #include <csignal>
@@ -39,14 +43,54 @@ enum class TagViolationReportingMode {
   kAsynchronous,
 };
 
+namespace internal {
+
+#if PA_BUILDFLAG(HAS_MEMORY_TAGGING) && PA_BUILDFLAG(IS_APPLE)
+// Cached result of `CPU::has_mte()`: -1 = uninitialized, 0 = disabled,
+// 1 = enabled. `constinit` avoids static-initializer ordering issues during
+// early allocator setup and eliminates function-local static guard overhead on
+// hot `LoadTagFromMemory()` / `raw_ptr` paths.
+PA_COMPONENT_EXPORT(PARTITION_ALLOC)
+extern std::atomic<int8_t> g_has_mte_for_apple;
+PA_COMPONENT_EXPORT(PARTITION_ALLOC)
+bool ResolveHasMteForAppleSlow() noexcept;
+PA_COMPONENT_EXPORT(PARTITION_ALLOC)
+void DisableMemoryTaggingForApple() noexcept;
+
+PA_ALWAYS_INLINE bool HasMteOnApple() noexcept {
+  int8_t state = g_has_mte_for_apple.load(std::memory_order_relaxed);
+  if (state >= 0) [[likely]] {
+    return state != 0;
+  }
+  return ResolveHasMteForAppleSlow();
+}
+#endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING) && PA_BUILDFLAG(IS_APPLE)
+
+}  // namespace internal
+
 namespace tagging {
 
 inline constexpr size_t kMemTagGranuleSize = 16u;
 
 // Bitmask of tags allowed for random generation (`IRG`) in `prctl`
-// `PR_SET_TAGGED_ADDR_CTRL`. Bit `t` == 1 allows tag `t`. Tag 0 is reserved
+// `PR_SET_TAGGED_ADDR_CTRL`. Bit `t` == 1 allows tag `t` (opposite of
+// `TagExclusionMask`, where bit `t` == 1 excludes tag `t`). Tag 0 is reserved
 // for untagged pointers, leaving tags 1..15 (`0xfffe`).
 inline constexpr unsigned long kPrctlTagAllowList = 0xfffeUL;
+
+// Note on `PA_X86_DCHECK_POISON_TOP_BYTE` (defined in `untagged_addr.h`):
+// In x86-64 DCHECK builds without sanitizer overrides, `SlotStart` and
+// compressed pool-offset freelists (`PoolOffsetLookup` / `EncodedPoolOffset`)
+// use `SlotTagSpec` (`MteTagSpec`) and populate bits [59:56] of non-null values
+// with `kX86DcheckPoisonTag`, stripping it when materializing a canonical
+// x86-64 pointer (`ToObject()`, `Offset()`, `GetPointer()`, `Decode()`).
+//
+// Limitations compared to hardware MTE:
+// - Raw pointers (`T*`, `void*`, `FreelistEntry*`) must remain canonical on
+//   x86-64 so the CPU can dereference them without top-byte ignore.
+// - Because `kX86DcheckPoisonTag` is a single constant nibble rather than a
+//   per-allocation tag stored in tag RAM, this catches unstripped type/offset
+//   bugs rather than temporal stale-tag mismatches across retags.
 
 // Strongly typed exclusion mask for `IRG` / `ChooseRandomTag()` /
 // `AssignRandomTagToMemoryRange()`, where a set bit `1 << tag` *excludes* `tag`
@@ -104,6 +148,8 @@ PA_COMPONENT_EXPORT(PARTITION_ALLOC)
 void* AssignRandomTagToMemoryRangeInternal(uintptr_t addr,
                                            size_t size,
                                            uint64_t mask);
+PA_COMPONENT_EXPORT(PARTITION_ALLOC)
+void* RemaskPointerInternal(void* ptr);
 #endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING)
 
 [[nodiscard]] PA_ALWAYS_INLINE constexpr bool CheckTagRegionParameters(
@@ -113,8 +159,69 @@ void* AssignRandomTagToMemoryRangeInternal(uintptr_t addr,
          sz > 0;
 }
 
+// Uncounted memory-tag read used only inside `DCHECK` assertions (such as
+// `SlotStart::Check()`) so diagnostic checks do not perturb test `LDG`
+// counters.
+[[nodiscard]] PA_ALWAYS_INLINE const void* PeekTagFromMemoryForDcheck(
+    const void* ptr) {
+#if PA_BUILDFLAG(HAS_MEMORY_TAGGING) && PA_BUILDFLAG(IS_APPLE)
+  if (!::partition_alloc::internal::HasMteOnApple()) [[likely]] {
+    return ptr;
+  }
+  return RemaskPointerInternal(const_cast<void*>(ptr));
+#elif PA_BUILDFLAG(HAS_MEMORY_TAGGING)
+  return RemaskPointerInternal(const_cast<void*>(ptr));
+#else
+  return ptr;
+#endif
+}
+
+#if PA_BUILDFLAG(DCHECKS_ARE_ON)
+PA_COMPONENT_EXPORT(PARTITION_ALLOC) void IncrementTagLoadCountForDcheck();
+#endif
+
 }  // namespace internal
 
+#if PA_BUILDFLAG(DCHECKS_ARE_ON)
+// Per-thread instrumentation for `LoadTagFromMemory()` (`LDG` on MTE hardware)
+// so unit tests can assert that allocation and deallocation fast/slow paths do
+// not reintroduce memory tag loads.
+PA_COMPONENT_EXPORT(PARTITION_ALLOC) void ResetTagLoadCountForTesting();
+[[nodiscard]] PA_COMPONENT_EXPORT(PARTITION_ALLOC) size_t
+    GetTagLoadCountForTesting();
+#endif  // PA_BUILDFLAG(DCHECKS_ARE_ON)
+
+// Loads the allocation tag stored in MTE tag RAM for `ptr` (`LDG` on MTE
+// hardware) and returns `ptr` carrying that tag in its upper bits.
+template <typename T>
+[[nodiscard]] PA_ALWAYS_INLINE T* LoadTagFromMemory(T* ptr) {
+#if PA_BUILDFLAG(DCHECKS_ARE_ON)
+  if (ptr) {
+    internal::IncrementTagLoadCountForDcheck();
+  }
+#endif
+#if PA_BUILDFLAG(HAS_MEMORY_TAGGING) && PA_BUILDFLAG(IS_APPLE)
+  if (!::partition_alloc::internal::HasMteOnApple()) [[likely]] {
+    return ptr;
+  }
+  return reinterpret_cast<T*>(
+      internal::RemaskPointerInternal(const_cast<std::remove_cv_t<T>*>(ptr)));
+#elif PA_BUILDFLAG(HAS_MEMORY_TAGGING)
+  return reinterpret_cast<T*>(
+      internal::RemaskPointerInternal(const_cast<std::remove_cv_t<T>*>(ptr)));
+#else
+  return ptr;
+#endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING)
+}
+
+template <typename Spec>
+template <typename T>
+PA_ALWAYS_INLINE T* BasicUntaggedAddr<Spec>::LoadTagFromMemory() const {
+  static_assert(std::is_same_v<Spec, ActiveTagSpec>,
+                "LoadTagFromMemory() loads hardware tags for ActiveTagSpec");
+  return ::partition_alloc::tagging::LoadTagFromMemory(
+      reinterpret_cast<T*>(address_));
+}
 // Selects a random non-zero 4-bit MTE tag excluding any tags in `exclusion`
 // (and tag 0, which is reserved for untagged memory) via hardware `IRG` without
 // writing to MTE tag RAM. Returns 0 when MTE is unavailable.
@@ -185,30 +292,6 @@ bool ChangeMemoryTaggingModeForAllThreadsPerProcess(TagViolationReportingMode);
 // MTE support is not available.
 PA_COMPONENT_EXPORT(PARTITION_ALLOC)
 TagViolationReportingMode GetMemoryTaggingModeForCurrentThread();
-
-// These forward-defined functions do not really exist in tagging.cc, they're
-// resolved by the dynamic linker to MTE-capable versions on the right hardware.
-#if PA_BUILDFLAG(HAS_MEMORY_TAGGING)
-PA_COMPONENT_EXPORT(PARTITION_ALLOC)
-void* RemaskPointerInternal(void* ptr);
-#endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING)
-
-// Gets a version of ptr that's safe to dereference.
-template <typename T>
-PA_ALWAYS_INLINE T* TagPtr(T* ptr) {
-#if PA_BUILDFLAG(HAS_MEMORY_TAGGING)
-  return reinterpret_cast<T*>(RemaskPointerInternal(ptr));
-#else
-  return ptr;
-#endif  // PA_BUILDFLAG(HAS_MEMORY_TAGGING)
-}
-
-// Gets a version of |address| that's safe to dereference, and casts to a
-// pointer.
-PA_ALWAYS_INLINE void* TagAddr(uintptr_t address) {
-  return TagPtr(reinterpret_cast<void*>(address));
-}
-
 }  // namespace internal
 
 #if PA_BUILDFLAG(HAS_MEMORY_TAGGING) && PA_BUILDFLAG(IS_ANDROID)
@@ -233,8 +316,11 @@ class [[nodiscard]] PA_COMPONENT_EXPORT(PARTITION_ALLOC)
 
  private:
 #if PA_BUILDFLAG(HAS_MEMORY_TAGGING)
+  // Sentinel never produced by mrs tco (non-TCO bits of TCO are RES0).
+  static constexpr uint64_t kUnsuspendedTco = ~uint64_t{0};
+
   // Stores the previous value of the Tag Check Override (TCO) register.
-  uint64_t previous_tco_ = 0;
+  uint64_t previous_tco_ = kUnsuspendedTco;
 #endif
 };
 

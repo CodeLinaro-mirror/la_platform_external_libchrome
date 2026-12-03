@@ -428,7 +428,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
   for (FreelistEntry* entry = slot_span->get_freelist_head(); entry;
        entry = entry->GetNext(slot_size)) {
     size_t slot_number = bucket->GetSlotNumber(
-        slot_span_start.offset(SlotStart::Unchecked(entry).Untag().value()));
+        slot_span_start.offset(SlotStart::Unchecked(entry).StripTag()));
     PA_DCHECK(slot_number < num_provisioned_slots);
     slot_usage[slot_number] = 0;
 #if !PA_BUILDFLAG(IS_WIN)
@@ -515,7 +515,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
       // FreelistEntry::EmplaceAndInitNull(back) will override it
       // anyway.
       auto* entry = slot_span_start.GetNthSlotStart(slot_index, slot_size)
-                        .Tag()
+                        .LoadTagFromMemory()
                         .ToObject<FreelistEntry>();
       if (num_new_freelist_entries) {
         back->SetNext(entry);
@@ -534,7 +534,7 @@ static size_t PartitionPurgeSlotSpan(PartitionRoot* root,
       // participate in an optimization related to page discarding (below), due
       // to its next pointer encoded as 0.
       last_slot = bucket->GetSlotNumber(
-          slot_span_start.offset(SlotStart::Unchecked(back).Untag().value()));
+          slot_span_start.offset(SlotStart::Unchecked(back).StripTag()));
 #endif
     } else {
       PA_DCHECK(!back);
@@ -1252,8 +1252,9 @@ bool PartitionRoot::TryReallocInPlaceForDirectMap(
       internal::SlotSpanMetadata::ToSlotSpanStart(slot_span, this);
 #if PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
   if (brp_enabled()) [[likely]] {
-    auto* ref_count = internal::InSlotMetadata::From(
-        {slot_span_start.AsSlotStart(), slot_span->bucket->slot_size});
+    auto* ref_count = internal::InSlotMetadataPointer(
+        slot_span_start.AsSlotStart().WithoutTag(),
+        slot_span->bucket->slot_size);
     if (ref_count->HasNonZeroRefs()) {
       return false;
     }
@@ -1326,8 +1327,8 @@ bool PartitionRoot::TryReallocInPlaceForDirectMap(
                                     slot_span->bucket->slot_size, raw_size);
 #if PA_CONFIG(IN_SLOT_METADATA_STORE_REQUESTED_SIZE)
   if (brp_enabled()) [[likely]] {
-    auto* ref_count = internal::InSlotMetadata::From(
-        {slot_span_start.AsSlotStart(), new_slot_size});
+    auto* ref_count = internal::InSlotMetadataPointer(
+        slot_span_start.AsSlotStart().WithoutTag(), new_slot_size);
     ref_count->SetRequestedSize(requested_size);
   }
 #endif  // PA_CONFIG(IN_SLOT_METADATA_STORE_REQUESTED_SIZE)
@@ -1345,7 +1346,7 @@ bool PartitionRoot::TryReallocInPlaceForDirectMap(
   // Write a new trailing cookie.
 #if PA_BUILDFLAG(USE_PARTITION_COOKIE)
   if (settings_.use_cookie) {
-    auto* object = slot_span_start.AsSlotStart().Tag().ToObject();
+    auto* object = slot_span_start.AsSlotStart().WithoutTag().ToObject();
     internal::PartitionCookieWriteValue(
         PA_UNSAFE_TODO(object + GetSlotUsableSize(slot_span)));
   }
@@ -1358,7 +1359,8 @@ bool PartitionRoot::TryReallocInPlaceForNormalBuckets(
     void* object,
     internal::SlotSpanMetadata* slot_span,
     size_t new_size) {
-  auto slot_start = SlotStart::Unchecked(object).Untag();
+  SlotStart tagged_slot_start = SlotStart::Unchecked(object);
+  UntaggedSlotStart slot_start = tagged_slot_start.StripTag();
   PA_DCHECK(GetReservationOffsetTable().IsManagedByNormalBuckets(
       slot_start.AsUntaggedAddr()));
 
@@ -1378,8 +1380,8 @@ bool PartitionRoot::TryReallocInPlaceForNormalBuckets(
   // realloc. Reject resize in place if we find some.
   internal::InSlotMetadata* ref_count = nullptr;
   if (brp_enabled()) [[likely]] {
-    ref_count = internal::InSlotMetadata::From(
-        {slot_start, slot_span->bucket->slot_size});
+    ref_count = internal::InSlotMetadataPointer(tagged_slot_start,
+                                                slot_span->bucket->slot_size);
     if (ref_count->HasNonZeroRefs()) {
       return false;
     }
@@ -1411,8 +1413,8 @@ bool PartitionRoot::TryReallocInPlaceForNormalBuckets(
     }
 #if PARTITION_ALLOC_HAS_DCHECKED_BRP
     if (brp_enabled()) [[likely]] {
-      internal::InSlotMetadata* new_ref_count = internal::InSlotMetadata::From(
-          {slot_start, slot_span->bucket->slot_size});
+      internal::InSlotMetadata* new_ref_count = internal::InSlotMetadataPointer(
+          tagged_slot_start, slot_span->bucket->slot_size);
       // Important to note that DCHECKED_BRP implies BACKUP_REF_PTR_SUPPORT and
       // thus `ref_count` is always set above.
       PA_DCHECK(new_ref_count == ref_count);
@@ -1484,7 +1486,7 @@ PA_ALWAYS_INLINE size_t GetExternalUsableSizeFromMetadata(const void* ptr) {
             address, internal::pool_handle::kBRPPoolHandle, reservation_info,
             offset);
     const internal::InSlotMetadata* in_slot_metadata =
-        internal::InSlotMetadata::From(slot_address_and_size);
+        internal::InSlotMetadataPointerLoadingTag(slot_address_and_size);
     if (in_slot_metadata->IsSmuggledSizeAvailable()) {
       // By convention, we do not set the bit for spans that store their
       // raw size; Checked Span instead acts
@@ -2075,7 +2077,7 @@ PA_NOINLINE void PartitionRoot::QuarantineForBrp(
 
 PA_NOINLINE size_t
 PartitionRoot::GetSlotSizeForTesting(const void* object) const {
-  auto slot_start = SlotStart::Unchecked(object).Untag();
+  auto slot_start = SlotStart::Unchecked(object).StripTag();
   auto* slot_span = SlotSpanMetadata::FromSlotStart(slot_start, this);
   return slot_span->bucket->slot_size;
 }

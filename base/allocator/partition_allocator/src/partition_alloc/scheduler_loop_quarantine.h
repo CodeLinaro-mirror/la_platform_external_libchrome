@@ -166,6 +166,7 @@ class SchedulerLoopQuarantineBranch {
  public:
   static constexpr bool kThreadBound = thread_bound;
   using Root = SchedulerLoopQuarantineRoot<Traits>;
+  static constexpr size_t kNumExclusions = Traits::kNumExclusions;
 
   explicit SchedulerLoopQuarantineBranch(
       Traits::Allocator* allocator_root,
@@ -200,6 +201,21 @@ class SchedulerLoopQuarantineBranch {
   // forces an update.
   void PublishStatsForTesting() PA_LOCKS_EXCLUDED(lock_);
 
+  // Fast inline predicate matching the early-exit check at the start of
+  // `Quarantine()`. When false, `Quarantine()` delegates immediately to
+  // `RawFreeWithThreadCache()` without touching stats or acquiring locks.
+  PA_EXCLUDE_FROM_EXPLICIT_INSTANTIATION
+  PA_ALWAYS_INLINE bool IsActive() const {
+    return enable_quarantine_ && !pause_quarantine_;
+  }
+
+#if PA_BUILDFLAG(DCHECKS_ARE_ON)
+  PA_EXCLUDE_FROM_EXPLICIT_INSTANTIATION
+  PA_ALWAYS_INLINE bool IsBeingDestructedForDCheck() const {
+    return being_destructed_.load(std::memory_order_relaxed);
+  }
+#endif  // PA_BUILDFLAG(DCHECKS_ARE_ON)
+
   bool IsQuarantineTarget(internal::BucketSizeDetails size_details) const;
 
   size_t GetCapacityInBytes() const {
@@ -208,41 +224,8 @@ class SchedulerLoopQuarantineBranch {
     }
     return branch_capacity_in_bytes_.load(std::memory_order_relaxed);
   }
-  // After shrinking the capacity, this branch may need to `Purge()` to meet the
-  // requirement.
-  void SetCapacityInBytes(size_t capacity_in_bytes);
 
   void Quarantine(Traits::QuarantineUnit unit) PA_LOCKS_EXCLUDED(lock_);
-
-  // TODO(crbug.com/329027914): Make these private once migration to
-  // TaskAnnotator is complete and SchedulerLoopQuarantineTaskObserver is
-  // removed.
-  PA_EXCLUDE_FROM_EXPLICIT_INSTANTIATION
-  PA_ALWAYS_INLINE void AllowScanlessPurge()
-    requires kThreadBound
-  {
-    // Always thread-bound; no need to lock.
-    FakeScopedGuard guard(lock_);
-
-    PA_CHECK(disallow_scanless_purge_ > 0);
-    --disallow_scanless_purge_;
-    if (disallow_scanless_purge_ == 0) {
-      // Now scanless purge is allowed. Purging at this timing is more
-      // performance efficient.
-      PurgeInternal(0);
-    }
-  }
-
-  PA_EXCLUDE_FROM_EXPLICIT_INSTANTIATION
-  PA_ALWAYS_INLINE void DisallowScanlessPurge()
-    requires kThreadBound
-  {
-    // Always thread-bound; no need to lock.
-    FakeScopedGuard guard(lock_);
-
-    ++disallow_scanless_purge_;
-    PA_CHECK(disallow_scanless_purge_ > 0);  // Overflow check.
-  }
 
   PA_EXCLUDE_FROM_EXPLICIT_INSTANTIATION
   PA_ALWAYS_INLINE void OnTaskStart(
@@ -357,6 +340,33 @@ class SchedulerLoopQuarantineBranch {
   int PausedCountForTesting() { return pause_quarantine_; }
 
  private:
+  PA_EXCLUDE_FROM_EXPLICIT_INSTANTIATION
+  PA_ALWAYS_INLINE void AllowScanlessPurge()
+    requires kThreadBound
+  {
+    // Always thread-bound; no need to lock.
+    FakeScopedGuard guard(lock_);
+
+    PA_CHECK(disallow_scanless_purge_ > 0);
+    --disallow_scanless_purge_;
+    if (disallow_scanless_purge_ == 0) {
+      // Now scanless purge is allowed. Purging at this timing is more
+      // performance efficient.
+      PurgeInternal(0);
+    }
+  }
+
+  PA_EXCLUDE_FROM_EXPLICIT_INSTANTIATION
+  PA_ALWAYS_INLINE void DisallowScanlessPurge()
+    requires kThreadBound
+  {
+    // Always thread-bound; no need to lock.
+    FakeScopedGuard guard(lock_);
+
+    ++disallow_scanless_purge_;
+    PA_CHECK(disallow_scanless_purge_ > 0);  // Overflow check.
+  }
+
   // `ToBeFreedArray` is used in `Quarantine` and
   // `PurgeInternalWithDefferedFree`. See the function comment about the
   // purpose. In order to avoid reentrancy issues, we must not deallocate any

@@ -42,7 +42,11 @@ internal::SlotSpanMetadata* CheckIsSlotStart(
 }  // namespace
 
 void SlotStart::Check(const PartitionRoot* root) const {
-  [[maybe_unused]] auto* slot_span_metadata = CheckIsSlotStart(Untag(), root);
+  [[maybe_unused]] auto* slot_span_metadata =
+      CheckIsSlotStart(StripTag(), root);
+#if PA_X86_DCHECK_POISON_TOP_BYTE
+  PA_DCHECK(!*this || ExtractTag() != 0);
+#endif
 #if PA_BUILDFLAG(HAS_MEMORY_TAGGING)
   const PartitionRoot* actual_root =
       root ? root : PartitionRoot::FromSlotSpanMetadata(slot_span_metadata);
@@ -53,8 +57,8 @@ void SlotStart::Check(const PartitionRoot* root) const {
       return;
     }
 #endif
-    const uint8_t memory_tag =
-        tagging::ExtractTag(internal::TagPtr(ToObject()));
+    const uint8_t memory_tag = tagging::ExtractTag(
+        tagging::internal::PeekTagFromMemoryForDcheck(ToObject()));
     if (ExtractTag() != memory_tag) [[unlikely]] {
       PA_DCHECK(internal::GetMemoryTaggingModeForCurrentThread() ==
                 TagViolationReportingMode::kDisabled);

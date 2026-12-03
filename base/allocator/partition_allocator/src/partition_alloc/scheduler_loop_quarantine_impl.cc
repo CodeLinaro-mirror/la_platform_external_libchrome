@@ -34,8 +34,9 @@ class BatchFreeQueue {
   PA_ALWAYS_INLINE explicit BatchFreeQueue(PartitionRoot* root) : root_(root) {}
   PA_ALWAYS_INLINE ~BatchFreeQueue() { Purge(); }
 
-  PA_ALWAYS_INLINE void Queue(UntaggedSlotStart slot_start) {
-    auto* slot_span = SlotSpanMetadata::FromSlotStart(slot_start, root_);
+  PA_ALWAYS_INLINE void Queue(SlotStart slot_start) {
+    auto* slot_span =
+        SlotSpanMetadata::FromSlotStart(slot_start.StripTag(), root_);
 
     // Direct-mapped deallocation releases then re-acquires the lock. The caller
     // may not expect that, but we never call this function on direct-mapped
@@ -59,7 +60,7 @@ class BatchFreeQueue {
 
  private:
   struct Entry {
-    UntaggedSlotStart slot_start;
+    SlotStart slot_start;
     SlotSpanMetadata* slot_span;
   };
 
@@ -81,8 +82,7 @@ BatchFreeQueue<QuarantineTarget::kMiracleObjects>::Purge() {
 
     // Make sure that we fault *before* locking. See
     // `PartitionRoot::RawFree` for detailed performance reasons.
-    auto* object =
-        entry.slot_start.Tag().template ToObject<volatile uintptr_t>();
+    auto* object = entry.slot_start.template ToObject<volatile uintptr_t>();
     *object = 0;
 
     // Also we are going to write into |*slot_span|.
@@ -114,13 +114,13 @@ BatchFreeQueue<QuarantineTarget::kSanitizedObjects>::Purge() {
 #if PA_BUILDFLAG(ENABLE_BACKUP_REF_PTR_SUPPORT)
     if (root_->brp_enabled()) {
       auto* metadata =
-          InSlotMetadata::From({entry.slot_start, size_details.slot_size()});
+          InSlotMetadataPointer(entry.slot_start, size_details.slot_size());
       if (metadata->IsAlive()) {
         // Since `FreeNoHooksImmediateInternal()` checks double-free, see if
         // the object is still alive.
         root_->FreeNoHooksImmediateInternal<
             FreeFlags::kSchedulerLoopQuarantine | FreeFlags::kNoHooks>(
-            entry.slot_start.Tag(), entry.slot_span, size_details);
+            entry.slot_start, entry.slot_span, size_details);
       } else {
         // We will check whether the object's refcount is equal to zero or not.
         // If the refcount is equal to zero, provide the object for miracle
@@ -131,17 +131,17 @@ BatchFreeQueue<QuarantineTarget::kSanitizedObjects>::Purge() {
           metadata->SetQuarantineRequest();
         } else {
           // Directly invoke miracle object's `SchedulerLoopQuarantine` here.
-          root_->SchedulerLoopQuarantine(entry.slot_start.Tag(),
-                                         entry.slot_span, size_details);
+          root_->SchedulerLoopQuarantine(entry.slot_start, entry.slot_span,
+                                         size_details);
         }
       }
     } else {
       // `metadata` is not available. Invoke miracle object's quarantine here.
-      root_->SchedulerLoopQuarantine(entry.slot_start.Tag(), entry.slot_span,
+      root_->SchedulerLoopQuarantine(entry.slot_start, entry.slot_span,
                                      size_details);
     }
 #else
-    root_->SchedulerLoopQuarantine(entry.slot_start.Tag(), entry.slot_span,
+    root_->SchedulerLoopQuarantine(entry.slot_start, entry.slot_span,
                                    size_details);
 #endif
   } while (size_);
@@ -157,7 +157,7 @@ class LazyBatchFreeQueue {
   PA_ALWAYS_INLINE explicit LazyBatchFreeQueue(PartitionRoot* root)
       : root_(root) {}
 
-  PA_ALWAYS_INLINE void Queue(UntaggedSlotStart slot_start) {
+  PA_ALWAYS_INLINE void Queue(SlotStart slot_start) {
     if (!queue_.has_value()) {
       queue_.emplace(root_);
     }
@@ -197,7 +197,7 @@ PA_ALWAYS_INLINE bool
 PartitionAllocQuarantineTraits::AllocatorInterface::CompareSlotWithObject(
     QuarantineSlot slot,
     const void* object) {
-  return SlotStart::Unchecked(object).Untag() == slot.slot_start.Untag();
+  return SlotStart::Unchecked(object).StripTag() == slot.slot_start.StripTag();
 }
 
 PA_ALWAYS_INLINE PartitionAllocQuarantineTraits::ThreadId
@@ -221,9 +221,9 @@ PartitionAllocQuarantineTraits::AllocatorInterface::ReleaseDequarantinedSlot(
     PartitionAllocQuarantineTraits::QuarantineUnit unit,
     QueueType& queue,
     PartitionAllocQuarantineTraits::AllocatorThreadCache* tcache) {
-  auto slot_start = unit.slot_start.Untag();
+  SlotStart slot_start = unit.slot_start;
 #if PA_BUILDFLAG(HAS_MEMORY_TAGGING)
-  root->RetagSlotIfNeeded(slot_start, unit.slot_size());
+  slot_start = root->RetagSlotIfNeeded(slot_start, unit.slot_size());
 #endif
   if constexpr (!thread_bound) {
     // Assuming that ThreadCache is not available as this is not thread-bound.
@@ -246,7 +246,8 @@ PartitionAllocQuarantineTraits::AllocatorInterface::ReleaseDequarantinedSlot(
           root->AdjustSizeForExtrasSubtract(slot_size_opt.value());
 
 #if PA_BUILDFLAG(DCHECKS_ARE_ON)
-      auto* slot_span = SlotSpanMetadata::FromSlotStart(slot_start, root);
+      auto* slot_span =
+          SlotSpanMetadata::FromSlotStart(slot_start.StripTag(), root);
       PA_DCHECK(!slot_span->CanStoreRawSize());
       PA_DCHECK(usable_size == root->GetSlotUsableSize(slot_span));
 #endif
